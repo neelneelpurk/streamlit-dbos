@@ -216,3 +216,21 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- streamlit-dbos component ---
+# Frontend dependencies and dev artifacts
+streamlit_dbos/frontend/node_modules/
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# DBOS local SQLite system database (created at runtime)
+*.sqlite
+*.sqlite-*
+dbos_demo.sqlite*
+
+# BUT: the compiled frontend MUST ship with the package, so un-ignore it
+# (the generic "build/" rule above would otherwise exclude it).
+!streamlit_dbos/frontend/build/
+!streamlit_dbos/frontend/build/**
