@@ -1,0 +1,3 @@
+recursive-include streamlit_dbos/frontend/build *
+include README.md
+include LICENSE
