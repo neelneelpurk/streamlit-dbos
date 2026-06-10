@@ -30,6 +30,33 @@ durably, surviving restarts — until a human sends a decision with
 it needs a UI. This component is that UI: drop it into any Streamlit app and get
 an interactive operator console for your workflows.
 
+## Architecture
+
+The Streamlit app is a **client**, not a DBOS runtime. It connects to a
+separately-running DBOS application (the **worker**) through DBOS's
+[`DBOSClient`](https://docs.dbos.dev/python/reference/client) — both talk to the
+same DBOS **system database**.
+
+```
+   ┌────────────────────────┐         ┌──────────────────────────────┐
+   │  Streamlit app (app.py)│         │  DBOS worker (worker.py)     │
+   │  ───────────────────── │         │  ──────────────────────────  │
+   │  DBOSClient            │         │  DBOS() + DBOS.launch()      │
+   │   • enqueue()          │         │   • drains the queue         │
+   │   • list_workflows()   │  ┌────┐ │   • durably runs workflows   │
+   │   • get_event()        │◀▶│ DB │◀▶│   • set_event() / recv()     │
+   │   • send()             │  └────┘ │                              │
+   │   • cancel/resume/fork │  system │  (workflows.py defines them) │
+   └────────────────────────┘   db    └──────────────────────────────┘
+```
+
+Why a client (instead of embedding DBOS in Streamlit)? The worker owns workflow
+execution, so in-flight workflows keep running independent of Streamlit reruns,
+restarts, or multiple browser sessions — and several Streamlit replicas can all
+observe and drive the same workflows. The component package never imports or
+launches a DBOS runtime; it just needs something with the `DBOSClient` method
+surface.
+
 ## Features
 
 - **Workflow list** with status badges (Running / Enqueued / Success / Error /
@@ -58,54 +85,78 @@ so no Node toolchain is required to *use* it.
 
 ## Quickstart
 
-```python
-import streamlit as st
-from dbos import DBOS, DBOSConfig, SetWorkflowID
-from streamlit_dbos import dbos_workflow_panel, list_workflow_dicts, dispatch_action, hitl_request
+**1. The worker** — defines workflows and runs the DBOS runtime
+(`worker.py`, importing shared `workflows.py`):
 
+```python
+# workflows.py — imported by BOTH the worker and the Streamlit client
+from dbos import DBOS, Queue
+
+SYSTEM_DATABASE_URL = "sqlite:///dbos_demo.sqlite"
+QUEUE = Queue("hitl_queue")
 APPROVAL = "decision"
 
-@DBOS.workflow()
+@DBOS.workflow(name="expense_approval")   # stable name so the client can enqueue it
 def expense_approval(amount: float):
-    # advertise that we need a human decision...
     DBOS.set_event("hitl", {"topic": APPROVAL, "type": "approval",
-                            "title": f"Approve ${amount}?"})
-    decision = DBOS.recv(APPROVAL, timeout_seconds=3600)   # blocks durably
+                            "title": f"Approve ${amount}?"})   # advertise the prompt
+    decision = DBOS.recv(APPROVAL, timeout_seconds=3600)       # blocks durably
     DBOS.set_event("hitl", None)
     return "approved" if decision and decision["approved"] else "rejected"
+```
 
-# Launch DBOS exactly once per process (cached across Streamlit reruns).
+```python
+# worker.py
+from dbos import DBOS
+import workflows
+DBOS(config={"name": "demo", "system_database_url": workflows.SYSTEM_DATABASE_URL,
+             "run_admin_server": False})
+DBOS.launch()
+import threading; threading.Event().wait()   # run forever, draining the queue
+```
+
+**2. The Streamlit app** — a `DBOSClient`, no embedded runtime:
+
+```python
+import streamlit as st, uuid
+from dbos import DBOSClient, EnqueueOptions
+from streamlit_dbos import dbos_workflow_panel, list_workflow_dicts, dispatch_action, hitl_request
+import workflows as wf
+
 @st.cache_resource
-def init():
-    DBOS(config={"name": "demo", "system_database_url": "sqlite:///demo.sqlite",
-                 "run_admin_server": False})
-    DBOS.launch()
-init()
+def get_client():
+    return DBOSClient(system_database_url=wf.SYSTEM_DATABASE_URL)
+client = get_client()
 
 if st.button("Start expense approval"):
-    with SetWorkflowID(str(__import__("uuid").uuid4())):
-        DBOS.start_workflow(expense_approval, 248.50)
+    client.enqueue(EnqueueOptions(queue_name="hitl_queue",
+                                  workflow_name="expense_approval",
+                                  workflow_id=str(uuid.uuid4())), 248.50)
 
-# Pull workflows + any pending HITL prompts, render the panel.
-workflows = list_workflow_dicts(limit=50)
+# Pull workflows + any pending HITL prompts via the client, render the panel.
+workflows_ = list_workflow_dicts(client, limit=50)
 pending = [
-    hitl_request(w["id"], **DBOS.get_event(w["id"], "hitl", timeout_seconds=0))
-    for w in workflows
-    if w["status"] == "PENDING" and DBOS.get_event(w["id"], "hitl", timeout_seconds=0)
+    hitl_request(w["id"], **client.get_event(w["id"], "hitl", timeout_seconds=0))
+    for w in workflows_
+    if w["status"] == "PENDING" and client.get_event(w["id"], "hitl", timeout_seconds=0)
 ]
-action = dbos_workflow_panel(workflows, pending, key="panel")
+action = dbos_workflow_panel(workflows_, pending, key="panel")
 
 # Apply the operator's action (deduping on nonce so one click = one effect).
 if action and action.get("nonce") != st.session_state.get("_nonce"):
     st.session_state["_nonce"] = action["nonce"]
-    dispatch_action(action)   # send()/cancel()/resume()/fork() onto DBOS
+    dispatch_action(client, action)   # send()/cancel()/resume()/fork() via the client
     st.rerun()
 ```
 
 A complete, runnable demo with three different HITL patterns (approval, choice,
-form) lives in [`example/app.py`](example/app.py):
+form) lives in [`example/`](example/):
 
 ```bash
+# terminal 1 — the DBOS application that executes workflows
+python example/worker.py
+
+# terminal 2 — the Streamlit operator console
 streamlit run example/app.py
 ```
 
@@ -132,38 +183,41 @@ by field name (form).
 Builds a pending-request dict for `pending=`. `type` ∈
 `approval | choice | text | form`.
 
-### `serialize_workflow(status, steps=None)` / `list_workflow_dicts(*, status=None, name=None, limit=50, with_steps=True, sort_desc=True)`
+### `serialize_workflow(status, steps=None)` / `list_workflow_dicts(client, *, status=None, name=None, limit=50, with_steps=True, sort_desc=True)`
 
 Serialize DBOS `WorkflowStatus` (+ `StepInfo`) objects into the panel's JSON.
-`list_workflow_dicts` is a convenience wrapper over `DBOS.list_workflows` +
-`DBOS.list_workflow_steps`.
+`list_workflow_dicts` is a convenience wrapper over `client.list_workflows` +
+`client.list_workflow_steps`. `client` is a `DBOSClient` (the static `DBOS`
+class also works — it exposes the same methods).
 
-### `dispatch_action(action)`
+### `dispatch_action(client, action)`
 
-Apply a returned action onto DBOS. `respond` →
-`DBOS.send(workflow_id, payload, topic)`; `cancel`/`resume`/`fork` → the
-matching `DBOS.*_workflow`. Returns a short status string (or `None` for
+Apply a returned action onto DBOS via `client`. `respond` →
+`client.send(workflow_id, payload, topic)`; `cancel`/`resume`/`fork` → the
+matching `client.*_workflow`. Returns a short status string (or `None` for
 no-ops). **Dedupe on `nonce` before calling** so one click isn't applied
 repeatedly across reruns.
 
 ## How HITL works
 
 ```
-   Streamlit (operator)                 DBOS workflow (background thread)
-   ─────────────────────                ────────────────────────────────
-                                        set_event("hitl", {...})  ── advertises prompt
-   get_event(id,"hitl",0) ◀──────────── (panel shows the action card)
+   Streamlit app (DBOSClient)            DBOS worker (runs the workflow)
+   ──────────────────────────            ──────────────────────────────
+   enqueue(...) ──────────────────────▶  dequeues, starts workflow
+                                         set_event("hitl", {...})  ── advertises prompt
+   get_event(id,"hitl",0) ◀───────────  (panel shows the action card)
    click Approve
-   dispatch_action(...)
-     └─ DBOS.send(id, payload, topic) ─▶ recv(topic) returns payload  ── workflow resumes
-                                        → runs remaining durable steps
-   list_workflow_dicts() ◀───────────── status becomes SUCCESS
+   dispatch_action(client, ...)
+     └─ client.send(id, payload, topic) ▶ recv(topic) returns payload  ── resumes
+                                         → runs remaining durable steps
+   list_workflow_dicts(client) ◀───────  status becomes SUCCESS
 ```
 
-The workflow blocks **durably** in its own background thread — Streamlit reruns
-never kill an in-flight workflow, and a crash/restart resumes it from the last
-completed step. The UI thread only ever does non-blocking
-`get_event(..., timeout_seconds=0)` polls, so it stays responsive.
+The workflow blocks **durably** inside the worker — Streamlit reruns (or even a
+restart of the Streamlit app) never kill an in-flight workflow, and a worker
+crash/restart resumes it from the last completed step. The UI only ever does
+non-blocking `client.get_event(..., timeout_seconds=0)` polls, so it stays
+responsive.
 
 ## Developing the frontend
 
@@ -184,8 +238,9 @@ npm run build        # emits streamlit_dbos/frontend/build
 
 ## Tests
 
-A headless end-to-end test (real DBOS runtime, SQLite, no browser) exercises the
-full lifecycle — launch → start → serialize → HITL handshake → dispatch:
+A headless end-to-end test spawns the real worker process and drives it purely
+through a `DBOSClient` (SQLite, no browser), exercising the full lifecycle —
+enqueue → observe → HITL handshake → dispatch → cancel:
 
 ```bash
 python example/smoke_test.py
@@ -193,15 +248,21 @@ python example/smoke_test.py
 
 ## Notes & limitations
 
-- **Database:** the demo uses DBOS's embedded **SQLite** system database (no
-  server needed). For multi-replica / production deployments, point
-  `system_database_url` at Postgres.
-- **Single launch:** call `DBOS()` + `DBOS.launch()` exactly once per process —
-  wrap it in `@st.cache_resource` (as the example does) so Streamlit reruns
-  don't re-launch it.
-- **Idempotency:** start workflows under `SetWorkflowID(...)` so a Streamlit
-  rerun that re-issues `start_workflow` attaches to the existing workflow
-  instead of starting a duplicate.
+- **Start the worker first.** `DBOSClient` connects to an existing system
+  database but does not run migrations — the worker's `DBOS.launch()` creates
+  and migrates it. The Streamlit app shows a clear error and stops if it can't
+  connect.
+- **Database:** the demo uses DBOS's **SQLite** system database (no server
+  needed), shared by the worker and the client via `DBOS_SYSTEM_DATABASE_URL`.
+  SQLite is fine for a single-host demo (one worker + one or more local
+  Streamlit processes). For multi-host / production deployments, point
+  `DBOS_SYSTEM_DATABASE_URL` at Postgres so the worker and every Streamlit
+  replica share one database.
+- **Stable workflow names:** register workflows with `@DBOS.workflow(name=...)`
+  so the client can `enqueue` them by string. Each enqueue uses a unique
+  `workflow_id` (idempotency key) so it's safe across Streamlit reruns.
+- **One client per process:** wrap `DBOSClient(...)` in `@st.cache_resource` so
+  reruns reuse the same connection pool.
 
 ## License
 

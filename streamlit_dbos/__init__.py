@@ -199,6 +199,7 @@ def serialize_workflow(
 
 
 def list_workflow_dicts(
+    client: Any,
     *,
     status: Optional[Union[str, List[str]]] = None,
     name: Optional[Union[str, List[str]]] = None,
@@ -208,18 +209,22 @@ def list_workflow_dicts(
 ) -> List[Dict[str, Any]]:
     """Query DBOS and return workflows already serialized for the panel.
 
-    Thin convenience wrapper over ``DBOS.list_workflows`` +
-    ``DBOS.list_workflow_steps``. Imported lazily so this module can be used
-    (e.g. for the frontend build) without DBOS installed.
-    """
-    from dbos import DBOS
+    Thin convenience wrapper over ``client.list_workflows`` +
+    ``client.list_workflow_steps``.
 
-    statuses = DBOS.list_workflows(
+    Parameters
+    ----------
+    client:
+        A ``dbos.DBOSClient`` (recommended for a Streamlit app, which observes a
+        separately-running DBOS application via its system database). The static
+        ``dbos.DBOS`` class also works, since it exposes the same methods.
+    """
+    statuses = client.list_workflows(
         status=status, name=name, limit=limit, sort_desc=sort_desc
     )
     out: List[Dict[str, Any]] = []
     for s in statuses:
-        steps = DBOS.list_workflow_steps(s.workflow_id) if with_steps else []
+        steps = client.list_workflow_steps(s.workflow_id) if with_steps else []
         out.append(serialize_workflow(s, steps))
     return out
 
@@ -227,16 +232,26 @@ def list_workflow_dicts(
 # ---------------------------------------------------------------------------
 # Action dispatch (frontend action -> DBOS)
 # ---------------------------------------------------------------------------
-def dispatch_action(action: Optional[Dict[str, Any]]) -> Optional[str]:
+def dispatch_action(
+    client: Any, action: Optional[Dict[str, Any]]
+) -> Optional[str]:
     """Apply an action returned by :func:`dbos_workflow_panel` to DBOS.
 
     Returns a short human-readable message describing what happened, or
     ``None`` for no-ops (``None`` action or ``refresh``).
 
     For ``respond`` actions, the operator's ``payload`` is delivered to the
-    waiting workflow with ``DBOS.send(workflow_id, payload, topic)`` — the
-    workflow receives it from its ``DBOS.recv(topic)`` call and decides how to
-    interpret it.
+    waiting workflow with ``client.send(workflow_id, payload, topic)`` — the
+    workflow (running in the DBOS worker process) receives it from its
+    ``DBOS.recv(topic)`` call and decides how to interpret it.
+
+    Parameters
+    ----------
+    client:
+        A ``dbos.DBOSClient`` (or the static ``dbos.DBOS`` class — both expose
+        ``send`` / ``cancel_workflow`` / ``resume_workflow`` / ``fork_workflow``).
+    action:
+        The action dict returned by :func:`dbos_workflow_panel`.
 
     Note: the same action value persists across reruns. Dedupe on the action's
     ``nonce`` before calling this so a single click isn't applied repeatedly.
@@ -244,23 +259,21 @@ def dispatch_action(action: Optional[Dict[str, Any]]) -> Optional[str]:
     if not action:
         return None
 
-    from dbos import DBOS
-
     kind = action.get("action")
     workflow_id = action.get("workflow_id")
 
     if kind == "refresh":
         return None
     if kind == "respond":
-        DBOS.send(workflow_id, action.get("payload"), action.get("topic"))
+        client.send(workflow_id, action.get("payload"), action.get("topic"))
         return f"Sent response to workflow {workflow_id}"
     if kind == "cancel":
-        DBOS.cancel_workflow(workflow_id)
+        client.cancel_workflow(workflow_id)
         return f"Cancelled workflow {workflow_id}"
     if kind == "resume":
-        DBOS.resume_workflow(workflow_id)
+        client.resume_workflow(workflow_id)
         return f"Resumed workflow {workflow_id}"
     if kind == "fork":
-        handle = DBOS.fork_workflow(workflow_id, 0)
+        handle = client.fork_workflow(workflow_id, 0)
         return f"Forked workflow {workflow_id} -> {handle.workflow_id}"
     return f"Unknown action: {kind}"

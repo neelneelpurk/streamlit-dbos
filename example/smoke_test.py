@@ -1,16 +1,29 @@
-"""Headless end-to-end test of the streamlit-dbos helpers against a real DBOS
-runtime (no browser / Streamlit server). Exercises: launch, start_workflow,
-serialize_workflow, list_workflow_dicts, the HITL set_event/recv handshake, and
-dispatch_action for both 'respond' and 'cancel'."""
+"""Headless end-to-end test of the client+worker architecture.
+
+Spawns the DBOS ``worker.py`` as a separate process, then drives it purely
+through a :class:`dbos.DBOSClient` (exactly as the Streamlit app does):
+enqueue -> observe via list_workflow_dicts -> read HITL prompt via get_event ->
+respond via dispatch_action -> verify result. Also exercises cancel.
+
+Run::
+
+    python example/smoke_test.py
+"""
 
 import os
+import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
-from dbos import DBOS, DBOSConfig, SetWorkflowID
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))  # repo root, for `streamlit_dbos`
+sys.path.insert(0, HERE)  # example dir, for `workflows`
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from dbos import DBOSClient, EnqueueOptions  # noqa: E402
+
+import workflows as wf  # noqa: E402
 from streamlit_dbos import (  # noqa: E402
     dispatch_action,
     hitl_request,
@@ -18,99 +31,132 @@ from streamlit_dbos import (  # noqa: E402
     serialize_workflow,
 )
 
-APPROVAL_TOPIC = "decision"
-STATUS_KEY = "hitl"
+
+def serialized_status(client, wid):
+    """Serialize a single workflow by id (panel-facing shape)."""
+    statuses = client.list_workflows(workflow_ids=[wid])
+    if not statuses:
+        return None
+    return serialize_workflow(statuses[0], client.list_workflow_steps(wid))
 
 
-@DBOS.step()
-def record(detail: str) -> str:
-    return detail
-
-
-@DBOS.workflow()
-def approval_wf(amount: float) -> str:
-    record(f"validate {amount}")
-    DBOS.set_event(STATUS_KEY, {"topic": APPROVAL_TOPIC, "type": "approval",
-                               "title": f"Approve ${amount}?"})
-    decision = DBOS.recv(APPROVAL_TOPIC, timeout_seconds=30)
-    DBOS.set_event(STATUS_KEY, None)
-    if decision and decision.get("approved"):
-        record("payout")
-        return f"APPROVED {amount}"
-    return f"REJECTED {amount}"
+def wait_for(predicate, timeout=20.0, interval=0.2):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval)
+    return None
 
 
 def main() -> int:
     tmp = tempfile.mkdtemp()
-    config: DBOSConfig = {
-        "name": "smoke",
-        "system_database_url": f"sqlite:///{tmp}/smoke.sqlite",
-        "run_admin_server": False,
-    }
-    DBOS(config=config)
-    DBOS.launch()
+    db_url = f"sqlite:///{os.path.join(tmp, 'demo.sqlite')}"
+    env = {**os.environ, "DBOS_SYSTEM_DATABASE_URL": db_url}
 
-    # 1. Start a workflow that will block on recv()
-    wid = "wf-smoke-1"
-    with SetWorkflowID(wid):
-        handle = DBOS.start_workflow(approval_wf, 248.5)
-    assert handle.workflow_id == wid
+    # 1. Launch the worker (the DBOS application) as a separate process.
+    worker = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, "worker.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        # 2. Connect a client once the worker has created/migrated the system DB.
+        client = wait_for(lambda: _try_connect(db_url), timeout=30)
+        assert client is not None, "client could not connect (worker didn't start?)"
+        print("[ok] DBOSClient connected to worker system DB")
 
-    # 2. Wait for it to reach recv() and publish its HITL state
-    state = None
-    for _ in range(50):
-        state = DBOS.get_event(wid, STATUS_KEY, timeout_seconds=0)
-        if state:
-            break
-        time.sleep(0.1)
-    assert state and state["type"] == "approval", f"no HITL state: {state}"
-    print("[ok] workflow published HITL state:", state["title"])
+        # 3. Enqueue an expense-approval workflow by name via the client.
+        wid = str(uuid.uuid4())
+        options: EnqueueOptions = {
+            "queue_name": wf.QUEUE_NAME,
+            "workflow_name": wf.WF_EXPENSE,
+            "workflow_id": wid,
+        }
+        client.enqueue(options, 248.50, "alex@corp.com")
+        print(f"[ok] enqueued {wf.WF_EXPENSE} as {wid}")
 
-    # 3. Serialize via list_workflow_dicts and check the panel-facing shape
-    dicts = list_workflow_dicts(limit=10)
-    wf = next(d for d in dicts if d["id"] == wid)
-    assert wf["status"] == "PENDING", wf["status"]
-    assert wf["name"].endswith("approval_wf")
-    assert any(s["function_name"] for s in wf["steps"]), "expected at least one step"
-    print(f"[ok] serialized workflow: status={wf['status']} steps={len(wf['steps'])}")
+        # 4. Worker should dequeue, run it to recv(), and publish HITL state.
+        state = wait_for(
+            lambda: client.get_event(wid, wf.STATUS_KEY, timeout_seconds=0)
+        )
+        assert state and state["type"] == "approval", f"no HITL state: {state}"
+        print("[ok] worker published HITL prompt:", state["title"])
 
-    # 4. Build a HITL request dict (what the example feeds to the panel)
-    req = hitl_request(wid, APPROVAL_TOPIC, type="approval", title=state["title"])
-    assert req["workflow_id"] == wid and req["type"] == "approval"
+        # 5. Observe via the panel-facing serializer.
+        dicts = list_workflow_dicts(client, limit=10)
+        entry = next(d for d in dicts if d["id"] == wid)
+        assert entry["status"] == "PENDING", entry["status"]
+        assert entry["name"] == wf.WF_EXPENSE, entry["name"]
+        assert any(s["function_name"] for s in entry["steps"])
+        print(f"[ok] observed via client: status={entry['status']} "
+              f"steps={len(entry['steps'])}")
 
-    # 5. Simulate the operator clicking Approve -> dispatch_action sends it
-    action = {"action": "respond", "nonce": 1, "workflow_id": wid,
-              "topic": APPROVAL_TOPIC, "response_type": "approval",
-              "payload": {"approved": True}}
-    msg = dispatch_action(action)
-    print("[ok] dispatch_action(respond):", msg)
+        req = hitl_request(wid, wf.APPROVAL_TOPIC, type="approval",
+                           title=state["title"])
+        assert req["workflow_id"] == wid
 
-    # 6. The workflow should now complete with APPROVED
-    result = handle.get_result()
-    assert result == "APPROVED 248.5", result
-    print("[ok] workflow result:", result)
+        # 6. Operator approves -> dispatch_action sends via the client.
+        action = {"action": "respond", "nonce": 1, "workflow_id": wid,
+                  "topic": wf.APPROVAL_TOPIC, "response_type": "approval",
+                  "payload": {"approved": True}}
+        print("[ok] dispatch_action(respond):", dispatch_action(client, action))
 
-    # 7. Verify serialization of a completed workflow (output populated)
-    final = serialize_workflow(DBOS.get_workflow_status(wid),
-                               DBOS.list_workflow_steps(wid))
-    assert final["status"] == "SUCCESS", final["status"]
-    assert final["output"] == "APPROVED 248.5"
-    print("[ok] completed workflow serialized: output=", final["output"])
+        # 7. Worker resumes and completes the workflow.
+        result = client.retrieve_workflow(wid).get_result()
+        assert result == "APPROVED — $248.50 reimbursed to alex@corp.com", result
+        print("[ok] workflow result:", result)
 
-    # 8. Exercise cancel on a second, still-blocked workflow
-    wid2 = "wf-smoke-2"
-    with SetWorkflowID(wid2):
-        DBOS.start_workflow(approval_wf, 10.0)
-    for _ in range(50):
-        if DBOS.get_event(wid2, STATUS_KEY, timeout_seconds=0):
-            break
-        time.sleep(0.1)
-    cancel_msg = dispatch_action({"action": "cancel", "nonce": 2, "workflow_id": wid2})
-    print("[ok] dispatch_action(cancel):", cancel_msg)
-    assert DBOS.get_workflow_status(wid2).status == "CANCELLED"
+        final = wait_for(
+            lambda: _completed(serialized_status(client, wid))
+        )
+        assert final and final["status"] == "SUCCESS", final
+        print("[ok] completed workflow serialized: output=", final["output"])
 
-    print("\nALL CHECKS PASSED ✅")
-    return 0
+        # 8. Cancel a second, still-blocked workflow via the client.
+        wid2 = str(uuid.uuid4())
+        client.enqueue(
+            {"queue_name": wf.QUEUE_NAME, "workflow_name": wf.WF_ROUTING,
+             "workflow_id": wid2},
+            "report.pdf",
+        )
+        wait_for(lambda: client.get_event(wid2, wf.STATUS_KEY, timeout_seconds=0))
+        print("[ok] dispatch_action(cancel):",
+              dispatch_action(client, {"action": "cancel", "nonce": 2,
+                                       "workflow_id": wid2}))
+        cancelled = wait_for(
+            lambda: (serialized_status(client, wid2) or {}).get("status")
+            == "CANCELLED"
+        )
+        assert cancelled, "workflow was not cancelled"
+        print("[ok] second workflow cancelled")
+
+        print("\nALL CHECKS PASSED ✅")
+        return 0
+    finally:
+        worker.terminate()
+        try:
+            worker.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+
+
+def _try_connect(db_url):
+    try:
+        c = DBOSClient(system_database_url=db_url)
+        c.list_workflows(limit=1)  # force a real query
+        return c
+    except Exception:
+        return None
+
+
+def _completed(entry):
+    if entry and entry["status"] in ("SUCCESS", "ERROR"):
+        return entry
+    return None
 
 
 if __name__ == "__main__":
