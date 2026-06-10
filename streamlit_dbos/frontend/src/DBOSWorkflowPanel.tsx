@@ -27,6 +27,7 @@ interface WorkflowInfo {
   created_at?: number | null
   updated_at?: number | null
   queue_name?: string | null
+  authenticated_user?: string | null
   output?: unknown
   error?: string | null
   steps?: StepInfo[]
@@ -60,6 +61,9 @@ interface PanelArgs {
   title?: string
   show_completed?: boolean
   allow_manage?: boolean
+  allow_respond?: boolean
+  current_user?: string | null
+  current_roles?: string[] | null
 }
 
 /* ------------------------------------------------------------------ *
@@ -100,9 +104,10 @@ function isActive(status: string): boolean {
 
 function HitlCard(props: {
   req: HitlRequest
+  disabled: boolean
   onAction: (payload: unknown) => void
 }): React.ReactElement {
-  const { req, onAction } = props
+  const { req, disabled, onAction } = props
   const [form, setForm] = useState<Record<string, unknown>>({})
   const [text, setText] = useState<string>("")
 
@@ -118,16 +123,24 @@ function HitlCard(props: {
       {req.title && <div className="hitl-title">{req.title}</div>}
       {req.description && <div className="hitl-desc">{req.description}</div>}
 
+      {disabled && (
+        <div className="hitl-locked">
+          🔒 You don't have permission to respond to this request.
+        </div>
+      )}
+
       {req.type === "approval" && (
         <div className="hitl-actions">
           <button
             className="btn btn-approve"
+            disabled={disabled}
             onClick={() => onAction({ approved: true })}
           >
             ✓ Approve
           </button>
           <button
             className="btn btn-reject"
+            disabled={disabled}
             onClick={() => onAction({ approved: false })}
           >
             ✕ Reject
@@ -141,6 +154,7 @@ function HitlCard(props: {
             <button
               key={opt}
               className="btn btn-choice"
+              disabled={disabled}
               onClick={() => onAction({ choice: opt })}
             >
               {opt}
@@ -155,12 +169,13 @@ function HitlCard(props: {
             className="input"
             placeholder="Type your response…"
             value={text}
+            disabled={disabled}
             onChange={(e) => setText(e.target.value)}
           />
           <button
             className="btn btn-submit"
             onClick={() => onAction({ text })}
-            disabled={text.trim().length === 0}
+            disabled={disabled || text.trim().length === 0}
           >
             Submit
           </button>
@@ -179,6 +194,7 @@ function HitlCard(props: {
                   <select
                     className="input"
                     value={String(val)}
+                    disabled={disabled}
                     onChange={(e) => setField(field.name, e.target.value)}
                   >
                     <option value="">Select…</option>
@@ -197,6 +213,7 @@ function HitlCard(props: {
                   <input
                     type="checkbox"
                     checked={Boolean(val)}
+                    disabled={disabled}
                     onChange={(e) => setField(field.name, e.target.checked)}
                   />
                   <span>{label}</span>
@@ -210,6 +227,7 @@ function HitlCard(props: {
                   <textarea
                     className="input"
                     value={String(val)}
+                    disabled={disabled}
                     onChange={(e) => setField(field.name, e.target.value)}
                   />
                 </label>
@@ -222,6 +240,7 @@ function HitlCard(props: {
                   className="input"
                   type={field.type === "number" ? "number" : "text"}
                   value={String(val)}
+                  disabled={disabled}
                   onChange={(e) =>
                     setField(
                       field.name,
@@ -234,7 +253,11 @@ function HitlCard(props: {
               </label>
             )
           })}
-          <button className="btn btn-submit" onClick={() => onAction(form)}>
+          <button
+            className="btn btn-submit"
+            disabled={disabled}
+            onClick={() => onAction(form)}
+          >
             Submit
           </button>
         </div>
@@ -312,6 +335,12 @@ function WorkflowCard(props: {
               <span className="v">{wf.queue_name}</span>
             </div>
           )}
+          {wf.authenticated_user && (
+            <div className="kv">
+              <span className="k">Started by</span>
+              <span className="v">{wf.authenticated_user}</span>
+            </div>
+          )}
           <div className="kv">
             <span className="k">Updated</span>
             <span className="v">{fmtTime(wf.updated_at)}</span>
@@ -377,7 +406,10 @@ function DBOSWorkflowPanel({ args, theme }: ComponentProps): React.ReactElement 
   const workflows = a.workflows || []
   const pending = a.pending || []
   const allowManage = a.allow_manage !== false
+  const allowRespond = a.allow_respond !== false
   const showCompleted = a.show_completed !== false
+  const currentUser = a.current_user || null
+  const currentRoles = a.current_roles || []
 
   // A monotonically increasing nonce makes every emitted action a *new*
   // value, so Streamlit always reruns even on repeated identical actions.
@@ -415,13 +447,25 @@ function DBOSWorkflowPanel({ args, theme }: ComponentProps): React.ReactElement 
     <div className="panel">
       <div className="panel-head">
         <span className="panel-title">{a.title || "DBOS Workflows"}</span>
-        <button
-          className="btn btn-sm btn-ghost"
-          onClick={() => emit("refresh")}
-          title="Refresh from the database"
-        >
-          ⟳ Refresh
-        </button>
+        <div className="panel-head-right">
+          {currentUser && (
+            <span className="user-chip" title={currentRoles.join(", ")}>
+              <span className="user-name">{currentUser}</span>
+              {currentRoles.map((r) => (
+                <span key={r} className="role-pill">
+                  {r}
+                </span>
+              ))}
+            </span>
+          )}
+          <button
+            className="btn btn-sm btn-ghost"
+            onClick={() => emit("refresh")}
+            title="Refresh from the database"
+          >
+            ⟳ Refresh
+          </button>
+        </div>
       </div>
 
       {pending.length > 0 && (
@@ -430,6 +474,7 @@ function DBOSWorkflowPanel({ args, theme }: ComponentProps): React.ReactElement 
             <HitlCard
               key={`${req.workflow_id}:${req.topic}`}
               req={req}
+              disabled={!allowRespond}
               onAction={(payload) =>
                 emit("respond", {
                   workflow_id: req.workflow_id,

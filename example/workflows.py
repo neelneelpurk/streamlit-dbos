@@ -42,6 +42,11 @@ WF_EXPENSE = "expense_approval"
 WF_ROUTING = "document_routing"
 WF_ONBOARDING = "onboarding"
 
+# Roles used by the demo (see app.py for the matching users + policy).
+ROLE_APPROVER = "approver"
+ROLE_OPERATOR = "operator"
+ROLE_ADMIN = "admin"
+
 
 # ---------------------------------------------------------------------------
 # Steps + workflows
@@ -53,7 +58,11 @@ def _record(kind: str, detail: str) -> str:
 
 
 @DBOS.workflow(name=WF_EXPENSE)
+@DBOS.required_roles([ROLE_APPROVER, ROLE_ADMIN])
 def expense_approval(amount: float, submitter: str) -> str:
+    # DBOS-native authorization: the worker restores the identity attached at
+    # enqueue time, and raises DBOSNotAuthorizedError here unless the caller
+    # holds the 'approver' or 'admin' role. Enforced even if the UI is bypassed.
     _record("validate", f"expense of ${amount:.2f} from {submitter}")
     DBOS.set_event(
         STATUS_KEY,

@@ -67,6 +67,11 @@ surface.
   - `text` — a free-text response box
   - `form` — a set of typed fields (text / number / textarea / select / checkbox)
 - **Workflow management** — cancel, resume, and fork buttons.
+- **Authentication & authorization** — optional, native. A pluggable login
+  (built-in credentials *or* Streamlit's OIDC `st.login`) plus a role-based
+  policy that gates UI controls **and** feeds DBOS's own
+  `@DBOS.required_roles` RBAC by stamping the operator's identity onto each
+  enqueued workflow.
 - **Theme-aware** — adapts to Streamlit's light/dark theme.
 - **Helper functions** that bridge the component to DBOS: serialize
   `WorkflowStatus`/`StepInfo` into the panel's JSON, and dispatch the panel's
@@ -162,11 +167,13 @@ streamlit run example/app.py
 
 ## API
 
-### `dbos_workflow_panel(workflows, pending=None, *, title="DBOS Workflows", show_completed=True, allow_manage=True, key=None)`
+### `dbos_workflow_panel(workflows, pending=None, *, title="DBOS Workflows", show_completed=True, allow_manage=True, allow_respond=True, user=None, policy=None, key=None)`
 
-Renders the panel. Returns `None` until the operator interacts, then the most
-recent **action dict**. Every action carries a monotonically increasing `nonce`
-so you can dedupe across Streamlit reruns:
+Renders the panel. Pass `user` (a `User`) to show who's signed in, and `policy`
+(a `Policy`) to derive which controls to show from the operator's roles.
+Returns `None` until the operator interacts, then the most recent **action
+dict**. Every action carries a monotonically increasing `nonce` so you can
+dedupe across Streamlit reruns:
 
 | action | payload shape |
 | --- | --- |
@@ -190,13 +197,29 @@ Serialize DBOS `WorkflowStatus` (+ `StepInfo`) objects into the panel's JSON.
 `client.list_workflow_steps`. `client` is a `DBOSClient` (the static `DBOS`
 class also works — it exposes the same methods).
 
-### `dispatch_action(client, action)`
+### `enqueue_workflow(client, queue_name, workflow_name, *args, user=None, policy=None, workflow_id=None, **enqueue_options)`
+
+Enqueue a workflow by name. When `user` is given, its identity/roles are stamped
+onto the workflow (`authenticated_user` / `authenticated_roles`) so DBOS-native
+`@DBOS.required_roles` is enforced by the worker. When `policy` is given, raises
+`AuthorizationError` if `user` may not start `workflow_name`. Returns the new
+workflow id.
+
+### `dispatch_action(client, action, *, user=None, policy=None)`
 
 Apply a returned action onto DBOS via `client`. `respond` →
 `client.send(workflow_id, payload, topic)`; `cancel`/`resume`/`fork` → the
-matching `client.*_workflow`. Returns a short status string (or `None` for
-no-ops). **Dedupe on `nonce` before calling** so one click isn't applied
-repeatedly across reruns.
+matching `client.*_workflow`. When `user` + `policy` are given, authorizes the
+action first (raising `AuthorizationError`) and stamps the actor onto HITL
+responses. Returns a short status string (or `None` for no-ops). **Dedupe on
+`nonce` before calling** so one click isn't applied repeatedly across reruns.
+
+### Auth — `login(config)`, `logout()`, `current_user()`, `verify_credentials(config, username, password)`, `AuthConfig`, `Policy`, `User`, `AuthorizationError`
+
+See [Authentication & authorization](#authentication--authorization) above.
+`login(AuthConfig)` renders the login UI and returns the `User` (or `None`);
+`Policy` has `can_start(user, name)`, `can_respond(user)`, `can_manage(user)`
+and `can(user, action)`.
 
 ## How HITL works
 
@@ -219,6 +242,81 @@ crash/restart resumes it from the last completed step. The UI only ever does
 non-blocking `client.get_event(..., timeout_seconds=0)` polls, so it stays
 responsive.
 
+## Authentication & authorization
+
+Auth is **opt-in**. If you want to gate the console, wire up the two cooperating
+layers in `streamlit_dbos.auth`.
+
+**1. Authenticate** — identify the operator. Two backends:
+
+```python
+from streamlit_dbos import AuthConfig, login
+
+# (a) built-in credentials (no identity provider needed)
+auth = AuthConfig(backend="credentials", users={
+    "alice": {"password": "…", "roles": ["approver"], "name": "Alice"},
+    # passwords may instead be sha256 hashes via "password_hash"
+})
+
+# (b) Streamlit-native OpenID Connect (st.login / st.user)
+auth = AuthConfig(backend="oidc", oidc_roles_claim="roles",
+                  oidc_username_claim="email", default_roles=["operator"])
+
+user = login(auth)          # renders the login UI; caches the User in session
+if user is None:
+    st.stop()               # not signed in yet
+```
+
+**2. Authorize** — a role-based `Policy`:
+
+```python
+from streamlit_dbos import Policy
+
+policy = Policy(
+    start={"expense_approval": ["approver"], "*": ["operator", "approver"]},
+    respond=["approver"],          # who can answer HITL prompts
+    manage=["admin"],              # who can cancel / resume / fork
+    admin_roles=["admin"],         # bypass everything
+)
+```
+
+The policy is enforced in **three** places (defense in depth):
+
+- **UI gating** — `dbos_workflow_panel(..., user=user, policy=policy)` hides the
+  HITL controls / management buttons the operator's roles don't permit, and
+  shows who's signed in.
+- **Server-side checks** — `enqueue_workflow(...)` and
+  `dispatch_action(..., user=user, policy=policy)` raise `AuthorizationError`
+  if the operator isn't allowed (so a tampered frontend can't bypass them).
+  `dispatch_action` also stamps the actor (`_actor` / `_roles`) onto HITL
+  responses for an audit trail.
+- **DBOS-native RBAC** — `enqueue_workflow` attaches the operator's identity to
+  the workflow (`authenticated_user` / `authenticated_roles`). The worker
+  restores that context, so a workflow decorated with
+  `@DBOS.required_roles([...])` is enforced **at execution time** — even if a
+  workflow is enqueued out-of-band, the worker refuses to run its body for an
+  under-privileged identity.
+
+```python
+# in the worker (workflows.py)
+@DBOS.workflow(name="expense_approval")
+@DBOS.required_roles(["approver", "admin"])      # enforced by the worker
+def expense_approval(amount, submitter): ...
+
+# in the Streamlit app
+from streamlit_dbos import enqueue_workflow, dispatch_action, AuthorizationError
+enqueue_workflow(client, "hitl_queue", "expense_approval", amount, submitter,
+                 user=user, policy=policy)        # identity-stamped enqueue
+try:
+    dispatch_action(client, action, user=user, policy=policy)
+except AuthorizationError as exc:
+    st.error(str(exc))
+```
+
+See [`example/demo_auth.py`](example/demo_auth.py) for a complete config (three
+roles: operator / approver / admin) and [`example/app.py`](example/app.py) for
+the wiring.
+
 ## Developing the frontend
 
 The frontend is a React + TypeScript app under `streamlit_dbos/frontend`.
@@ -240,10 +338,13 @@ npm run build        # emits streamlit_dbos/frontend/build
 
 A headless end-to-end test spawns the real worker process and drives it purely
 through a `DBOSClient` (SQLite, no browser), exercising the full lifecycle —
-enqueue → observe → HITL handshake → dispatch → cancel:
+enqueue → observe → HITL handshake → dispatch → cancel — plus the auth layers
+(UI-side policy gating, DBOS-native `@required_roles` blocking, identity
+stamping):
 
 ```bash
-python example/smoke_test.py
+python example/smoke_test.py     # end-to-end (spawns the worker)
+python example/test_auth.py      # fast pure-logic auth/policy unit tests
 ```
 
 ## Notes & limitations

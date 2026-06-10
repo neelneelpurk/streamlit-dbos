@@ -11,9 +11,21 @@ actions the frontend returns (respond / cancel / resume / fork) onto DBOS.
 """
 
 import os
+import uuid
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 import streamlit.components.v1 as components
+
+from .auth import (
+    AuthConfig,
+    AuthorizationError,
+    Policy,
+    User,
+    current_user,
+    login,
+    logout,
+    verify_credentials,
+)
 
 # ---------------------------------------------------------------------------
 # Component declaration
@@ -40,8 +52,18 @@ __all__ = [
     "dbos_workflow_panel",
     "serialize_workflow",
     "list_workflow_dicts",
+    "enqueue_workflow",
     "dispatch_action",
     "hitl_request",
+    # auth / authz
+    "AuthConfig",
+    "Policy",
+    "User",
+    "AuthorizationError",
+    "login",
+    "logout",
+    "current_user",
+    "verify_credentials",
 ]
 
 
@@ -55,6 +77,9 @@ def dbos_workflow_panel(
     title: str = "DBOS Workflows",
     show_completed: bool = True,
     allow_manage: bool = True,
+    allow_respond: bool = True,
+    user: Optional[User] = None,
+    policy: Optional[Policy] = None,
     key: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Render the DBOS workflow panel.
@@ -76,6 +101,16 @@ def dbos_workflow_panel(
         listed.
     allow_manage:
         When False, the cancel / resume / fork management buttons are hidden.
+    allow_respond:
+        When False, HITL action controls are shown read-only (no submit).
+    user:
+        The authenticated :class:`~streamlit_dbos.auth.User`, if any. When
+        provided, their name/roles are shown in the panel header.
+    policy:
+        An optional :class:`~streamlit_dbos.auth.Policy`. When given together
+        with ``user``, it overrides ``allow_manage`` / ``allow_respond`` from
+        the user's roles (UI gating). Server-side enforcement still happens in
+        :func:`dispatch_action`.
     key:
         A stable Streamlit key. Recommended so the component keeps its state
         (expanded rows, form inputs) across reruns.
@@ -93,12 +128,20 @@ def dbos_workflow_panel(
           "workflow_id": str}``
         - ``{"action": "refresh", "nonce": int}``
     """
+    # If a policy + user are supplied, derive UI permissions from the roles.
+    if policy is not None:
+        allow_manage = allow_manage and policy.can_manage(user)
+        allow_respond = allow_respond and policy.can_respond(user)
+
     return _component_func(
         workflows=list(workflows),
         pending=list(pending or []),
         title=title,
         show_completed=show_completed,
         allow_manage=allow_manage,
+        allow_respond=allow_respond,
+        current_user=user.label if user is not None else None,
+        current_roles=list(user.roles) if user is not None else None,
         key=key,
         default=None,
     )
@@ -192,6 +235,7 @@ def serialize_workflow(
         "created_at": getattr(status, "created_at", None),
         "updated_at": getattr(status, "updated_at", None),
         "queue_name": getattr(status, "queue_name", None),
+        "authenticated_user": getattr(status, "authenticated_user", None),
         "output": _jsonable(getattr(status, "output", None)),
         "error": str(err) if err else None,
         "steps": [_serialize_step(s) for s in (steps or [])],
@@ -230,10 +274,59 @@ def list_workflow_dicts(
 
 
 # ---------------------------------------------------------------------------
+# Enqueue with identity (frontend "start" -> DBOS, with DBOS-native RBAC)
+# ---------------------------------------------------------------------------
+def enqueue_workflow(
+    client: Any,
+    queue_name: str,
+    workflow_name: str,
+    *args: Any,
+    user: Optional[User] = None,
+    policy: Optional[Policy] = None,
+    workflow_id: Optional[str] = None,
+    **enqueue_options: Any,
+) -> str:
+    """Enqueue a workflow by name, attaching the operator's identity.
+
+    The operator's ``username`` and ``roles`` are written onto the workflow as
+    ``authenticated_user`` / ``authenticated_roles``. The DBOS worker restores
+    that auth context when it runs the workflow, so any workflow decorated with
+    ``@DBOS.required_roles([...])`` is enforced natively at execution time.
+
+    If a ``policy`` is supplied it is checked first; an :class:`AuthorizationError`
+    is raised when ``user`` may not start ``workflow_name``.
+
+    Returns the new workflow's id.
+    """
+    if policy is not None and not policy.can_start(user, workflow_name):
+        who = user.label if user is not None else "anonymous"
+        raise AuthorizationError(
+            f"{who} is not permitted to start '{workflow_name}'."
+        )
+
+    options: Dict[str, Any] = {
+        "queue_name": queue_name,
+        "workflow_name": workflow_name,
+        "workflow_id": workflow_id or str(uuid.uuid4()),
+    }
+    if user is not None:
+        options["authenticated_user"] = user.username
+        options["authenticated_roles"] = list(user.roles)
+    options.update(enqueue_options)
+
+    handle = client.enqueue(options, *args)
+    return handle.workflow_id
+
+
+# ---------------------------------------------------------------------------
 # Action dispatch (frontend action -> DBOS)
 # ---------------------------------------------------------------------------
 def dispatch_action(
-    client: Any, action: Optional[Dict[str, Any]]
+    client: Any,
+    action: Optional[Dict[str, Any]],
+    *,
+    user: Optional[User] = None,
+    policy: Optional[Policy] = None,
 ) -> Optional[str]:
     """Apply an action returned by :func:`dbos_workflow_panel` to DBOS.
 
@@ -252,6 +345,12 @@ def dispatch_action(
         ``send`` / ``cancel_workflow`` / ``resume_workflow`` / ``fork_workflow``).
     action:
         The action dict returned by :func:`dbos_workflow_panel`.
+    user, policy:
+        When both are supplied, the action is authorized against the policy
+        before being applied; an :class:`AuthorizationError` is raised if the
+        operator's roles don't permit it. For ``respond`` actions the operator's
+        identity is stamped onto the payload (``_actor`` / ``_roles``) so the
+        workflow has an audit trail of who responded.
 
     Note: the same action value persists across reruns. Dedupe on the action's
     ``nonce`` before calling this so a single click isn't applied repeatedly.
@@ -262,11 +361,19 @@ def dispatch_action(
     kind = action.get("action")
     workflow_id = action.get("workflow_id")
 
+    if policy is not None and not policy.can(user, kind):
+        who = user.label if user is not None else "anonymous"
+        raise AuthorizationError(f"{who} is not permitted to '{kind}'.")
+
     if kind == "refresh":
         return None
     if kind == "respond":
-        client.send(workflow_id, action.get("payload"), action.get("topic"))
-        return f"Sent response to workflow {workflow_id}"
+        payload = action.get("payload")
+        if user is not None and isinstance(payload, dict):
+            payload = {**payload, "_actor": user.username, "_roles": list(user.roles)}
+        client.send(workflow_id, payload, action.get("topic"))
+        actor = f" by {user.label}" if user is not None else ""
+        return f"Sent response to workflow {workflow_id}{actor}"
     if kind == "cancel":
         client.cancel_workflow(workflow_id)
         return f"Cancelled workflow {workflow_id}"

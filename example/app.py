@@ -21,19 +21,23 @@ Run it::
 """
 
 import time
-import uuid
 
 import streamlit as st
-from dbos import DBOSClient, EnqueueOptions
+from dbos import DBOSClient
 
 from streamlit_dbos import (
+    AuthorizationError,
     dbos_workflow_panel,
     dispatch_action,
+    enqueue_workflow,
     hitl_request,
     list_workflow_dicts,
+    login,
+    logout,
 )
 
 import workflows as wf
+from demo_auth import AUTH_CONFIG, POLICY
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +56,20 @@ except Exception as exc:  # pragma: no cover - connection / worker-not-started
         "Could not connect to the DBOS system database. Start the worker first:\n\n"
         "    python example/worker.py\n\n"
         f"Details: {exc}"
+    )
+    st.stop()
+
+
+# ---------------------------------------------------------------------------
+# Authentication gate — identify the operator before showing the console.
+# ---------------------------------------------------------------------------
+st.set_page_config(page_title="DBOS Workflow Panel", page_icon="🛠️", layout="centered")
+
+user = login(AUTH_CONFIG)
+if user is None:
+    st.info(
+        "Demo logins — **alice**/`approver` (approver), **omar**/`operator` "
+        "(operator), **root**/`admin` (admin)."
     )
     st.stop()
 
@@ -86,7 +104,6 @@ def collect_pending(workflow_dicts):
 # ---------------------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------------------
-st.set_page_config(page_title="DBOS Workflow Panel", page_icon="🛠️", layout="centered")
 st.title("🛠️ DBOS workflows with human-in-the-loop")
 st.caption(
     "This console talks to a running DBOS worker via DBOSClient. Start a "
@@ -95,16 +112,23 @@ st.caption(
 )
 
 with st.sidebar:
-    st.header("Start a workflow")
-    st.caption("Enqueued onto the worker via DBOSClient.enqueue().")
+    st.header(f"👤 {user.label}")
+    st.caption("Roles: " + (", ".join(user.roles) or "none"))
+    if st.button("Log out", use_container_width=True):
+        logout()
+        st.rerun()
+
+    st.divider()
+    st.subheader("Start a workflow")
+    st.caption("Enqueued onto the worker via DBOSClient, stamped with your identity.")
     for label, (workflow_name, args) in wf.DEMO_WORKFLOWS.items():
-        if st.button(label, use_container_width=True):
-            options: EnqueueOptions = {
-                "queue_name": wf.QUEUE_NAME,
-                "workflow_name": workflow_name,
-                "workflow_id": str(uuid.uuid4()),
-            }
-            client.enqueue(options, *args)
+        allowed = POLICY.can_start(user, workflow_name)
+        if st.button(label, use_container_width=True, disabled=not allowed,
+                     help=None if allowed else "Your role can't start this workflow"):
+            # enqueue_workflow checks the policy and attaches the operator's
+            # identity/roles so DBOS-native @required_roles is enforced too.
+            enqueue_workflow(client, wf.QUEUE_NAME, workflow_name, *args,
+                             user=user, policy=POLICY)
             time.sleep(0.3)  # let the worker dequeue and publish HITL state
             st.rerun()
 
@@ -112,19 +136,26 @@ with st.sidebar:
 workflow_dicts = list_workflow_dicts(client, limit=50)
 pending = collect_pending(workflow_dicts)
 
+# The panel derives which controls to show from the user's roles via `policy`.
 action = dbos_workflow_panel(
     workflow_dicts,
     pending,
     title="Workflows",
+    user=user,
+    policy=POLICY,
     key="dbos_panel",
 )
 
 # Apply the operator's action, deduping on the nonce so a single click is
-# applied exactly once across reruns.
+# applied exactly once across reruns. dispatch_action re-checks the policy
+# server-side (defense in depth) and stamps the actor onto HITL responses.
 if action and action.get("nonce") != st.session_state.get("_last_nonce"):
     st.session_state["_last_nonce"] = action.get("nonce")
-    msg = dispatch_action(client, action)
-    if msg:
-        st.toast(msg)
+    try:
+        msg = dispatch_action(client, action, user=user, policy=POLICY)
+        if msg:
+            st.toast(msg)
+    except AuthorizationError as exc:
+        st.error(str(exc))
     time.sleep(0.3)  # give the worker a moment to advance the workflow
     st.rerun()

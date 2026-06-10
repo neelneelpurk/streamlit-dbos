@@ -21,15 +21,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))  # repo root, for `streamlit_dbos`
 sys.path.insert(0, HERE)  # example dir, for `workflows`
 
-from dbos import DBOSClient, EnqueueOptions  # noqa: E402
+from dbos import DBOSClient  # noqa: E402
 
 import workflows as wf  # noqa: E402
+from demo_auth import AUTH_CONFIG, POLICY  # noqa: E402
 from streamlit_dbos import (  # noqa: E402
+    AuthorizationError,
+    User,
     dispatch_action,
+    enqueue_workflow,
     hitl_request,
     list_workflow_dicts,
     serialize_workflow,
+    verify_credentials,
 )
+
+APPROVER = User(username="alice", roles=[wf.ROLE_APPROVER, wf.ROLE_OPERATOR])
+OPERATOR = User(username="omar", roles=[wf.ROLE_OPERATOR])
+ADMIN = User(username="root", roles=[wf.ROLE_ADMIN])
 
 
 def serialized_status(client, wid):
@@ -69,15 +78,13 @@ def main() -> int:
         assert client is not None, "client could not connect (worker didn't start?)"
         print("[ok] DBOSClient connected to worker system DB")
 
-        # 3. Enqueue an expense-approval workflow by name via the client.
-        wid = str(uuid.uuid4())
-        options: EnqueueOptions = {
-            "queue_name": wf.QUEUE_NAME,
-            "workflow_name": wf.WF_EXPENSE,
-            "workflow_id": wid,
-        }
-        client.enqueue(options, 248.50, "alex@corp.com")
-        print(f"[ok] enqueued {wf.WF_EXPENSE} as {wid}")
+        # 3. Enqueue an expense-approval workflow by name, stamped with the
+        #    approver's identity (the workflow has @required_roles(approver)).
+        wid = enqueue_workflow(client, wf.QUEUE_NAME, wf.WF_EXPENSE,
+                               248.50, "alex@corp.com",
+                               user=APPROVER, policy=POLICY,
+                               workflow_id=str(uuid.uuid4()))
+        print(f"[ok] enqueued {wf.WF_EXPENSE} as {wid} (as {APPROVER.username})")
 
         # 4. Worker should dequeue, run it to recv(), and publish HITL state.
         state = wait_for(
@@ -99,11 +106,12 @@ def main() -> int:
                            title=state["title"])
         assert req["workflow_id"] == wid
 
-        # 6. Operator approves -> dispatch_action sends via the client.
+        # 6. Approver approves -> dispatch_action authorizes + sends via client.
         action = {"action": "respond", "nonce": 1, "workflow_id": wid,
                   "topic": wf.APPROVAL_TOPIC, "response_type": "approval",
                   "payload": {"approved": True}}
-        print("[ok] dispatch_action(respond):", dispatch_action(client, action))
+        print("[ok] dispatch_action(respond):",
+              dispatch_action(client, action, user=APPROVER, policy=POLICY))
 
         # 7. Worker resumes and completes the workflow.
         result = client.retrieve_workflow(wid).get_result()
@@ -116,23 +124,67 @@ def main() -> int:
         assert final and final["status"] == "SUCCESS", final
         print("[ok] completed workflow serialized: output=", final["output"])
 
-        # 8. Cancel a second, still-blocked workflow via the client.
-        wid2 = str(uuid.uuid4())
-        client.enqueue(
-            {"queue_name": wf.QUEUE_NAME, "workflow_name": wf.WF_ROUTING,
-             "workflow_id": wid2},
-            "report.pdf",
-        )
+        # 8. Operator starts a routing workflow; admin cancels it.
+        wid2 = enqueue_workflow(client, wf.QUEUE_NAME, wf.WF_ROUTING,
+                                "report.pdf", user=OPERATOR, policy=POLICY,
+                                workflow_id=str(uuid.uuid4()))
         wait_for(lambda: client.get_event(wid2, wf.STATUS_KEY, timeout_seconds=0))
-        print("[ok] dispatch_action(cancel):",
-              dispatch_action(client, {"action": "cancel", "nonce": 2,
-                                       "workflow_id": wid2}))
+
+        # An operator may NOT manage (cancel) — policy blocks it UI-side.
+        try:
+            dispatch_action(client, {"action": "cancel", "nonce": 2,
+                                     "workflow_id": wid2},
+                            user=OPERATOR, policy=POLICY)
+            raise AssertionError("operator cancel should have been blocked")
+        except AuthorizationError as exc:
+            print("[ok] policy blocked operator cancel:", exc)
+
+        # Admin may cancel.
+        print("[ok] dispatch_action(cancel as admin):",
+              dispatch_action(client, {"action": "cancel", "nonce": 3,
+                                       "workflow_id": wid2},
+                              user=ADMIN, policy=POLICY))
         cancelled = wait_for(
             lambda: (serialized_status(client, wid2) or {}).get("status")
             == "CANCELLED"
         )
         assert cancelled, "workflow was not cancelled"
-        print("[ok] second workflow cancelled")
+        print("[ok] second workflow cancelled by admin")
+
+        # 9. DBOS-native RBAC (defense in depth). expense_approval is decorated
+        #    with @DBOS.required_roles([approver, admin]).
+        #    (a) enqueue_workflow's policy blocks an operator UI-side first.
+        try:
+            enqueue_workflow(client, wf.QUEUE_NAME, wf.WF_EXPENSE, 10.0, "x@y.z",
+                             user=OPERATOR, policy=POLICY)
+            raise AssertionError("operator expense start should be blocked")
+        except AuthorizationError as exc:
+            print("[ok] policy blocked operator expense start:", exc)
+
+        #    (b) Even bypassing the UI policy, the worker refuses to run the
+        #        workflow body for an under-privileged identity: it never
+        #        reaches SUCCESS and produces no output (the body never runs).
+        wid3 = enqueue_workflow(client, wf.QUEUE_NAME, wf.WF_EXPENSE, 10.0, "x@y.z",
+                                user=OPERATOR)  # no policy -> bypass UI gate
+        ran = wait_for(
+            lambda: (serialized_status(client, wid3) or {}).get("status")
+            == "SUCCESS",
+            timeout=4,
+        )
+        entry = serialized_status(client, wid3)
+        assert not ran and entry["status"] != "SUCCESS", \
+            f"unauthorized workflow should not run, got {entry['status']}"
+        assert entry["output"] is None, f"body ran unexpectedly: {entry['output']}"
+        print(f"[ok] DBOS @required_roles blocked unauthorized run "
+              f"(status={entry['status']}, no output)")
+
+        # 10. Credential verification (built-in auth backend).
+        assert verify_credentials(AUTH_CONFIG, "alice", "approver") is not None
+        assert verify_credentials(AUTH_CONFIG, "alice", "wrong") is None
+        assert verify_credentials(AUTH_CONFIG, "ghost", "x") is None
+        good = verify_credentials(AUTH_CONFIG, "alice", "approver")
+        assert wf.ROLE_APPROVER in good.roles
+        print("[ok] verify_credentials accepts/rejects correctly")
 
         print("\nALL CHECKS PASSED ✅")
         return 0
