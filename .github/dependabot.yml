@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # Python dependencies (declared in pyproject.toml at the repo root).
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  # Frontend npm dependencies for the React component.
+  - package-ecosystem: npm
+    directory: "/streamlit_dbos/frontend"
+    schedule:
+      interval: weekly
+
+  # GitHub Actions used by the workflows under .github/workflows.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
