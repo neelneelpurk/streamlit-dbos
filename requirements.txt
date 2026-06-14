@@ -1,3 +1,6 @@
 # Runtime dependencies for the streamlit-dbos component and its example app.
+# Only `streamlit` is required by the library core; `dbos` is needed to run the
+# example app and the DBOS worker, not by the `streamlit_dbos` package itself
+# (the package duck-types the DBOS client and never imports `dbos`).
 streamlit>=1.20
 dbos>=2.0
