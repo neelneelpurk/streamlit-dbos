@@ -5,20 +5,31 @@ app you'd load users from your secrets store or use the ``"oidc"`` backend with
 your identity provider — these plaintext demo users are for illustration only.
 """
 
+import os
+
 from streamlit_dbos import AuthConfig, Policy
 
 import workflows as wf
+
+# Demo-only passwords. These are illustration credentials, NOT secrets — never
+# ship plaintext passwords like this in production. They are read from env vars
+# so deployments can override them, but the fallback defaults match the demo
+# logins documented in example/README.md (alice/approver, omar/operator,
+# root/admin).
+_ALICE_PASSWORD = os.environ.get("DEMO_ALICE_PASSWORD", "approver")
+_OMAR_PASSWORD = os.environ.get("DEMO_OMAR_PASSWORD", "operator")
+_ROOT_PASSWORD = os.environ.get("DEMO_ROOT_PASSWORD", "admin")
 
 # Three demo operators with different roles.
 AUTH_CONFIG = AuthConfig(
     backend="credentials",
     title="Sign in to the DBOS console",
     users={
-        "alice": {"password": "approver", "name": "Alice (Approver)",
+        "alice": {"password": _ALICE_PASSWORD, "name": "Alice (Approver)",
                   "roles": [wf.ROLE_APPROVER, wf.ROLE_OPERATOR]},
-        "omar": {"password": "operator", "name": "Omar (Operator)",
+        "omar": {"password": _OMAR_PASSWORD, "name": "Omar (Operator)",
                  "roles": [wf.ROLE_OPERATOR]},
-        "root": {"password": "admin", "name": "Root (Admin)",
+        "root": {"password": _ROOT_PASSWORD, "name": "Root (Admin)",
                  "roles": [wf.ROLE_ADMIN]},
     },
 )
