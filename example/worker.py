@@ -22,9 +22,8 @@ import logging
 import signal
 import threading
 
-from dbos import DBOS, DBOSConfig
-
 import workflows  # noqa: F401  (registers the @DBOS.workflow definitions)
+from dbos import DBOS, DBOSConfig
 
 logger = logging.getLogger("worker")
 

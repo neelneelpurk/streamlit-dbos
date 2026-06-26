@@ -7,9 +7,9 @@ your identity provider — these plaintext demo users are for illustration only.
 
 import os
 
-from streamlit_dbos import AuthConfig, Policy
-
 import workflows as wf
+
+from streamlit_dbos import AuthConfig, Policy
 
 # Demo-only passwords. These are illustration credentials, NOT secrets — never
 # ship plaintext passwords like this in production. They are read from env vars
@@ -25,12 +25,21 @@ AUTH_CONFIG = AuthConfig(
     backend="credentials",
     title="Sign in to the DBOS console",
     users={
-        "alice": {"password": _ALICE_PASSWORD, "name": "Alice (Approver)",
-                  "roles": [wf.ROLE_APPROVER, wf.ROLE_OPERATOR]},
-        "omar": {"password": _OMAR_PASSWORD, "name": "Omar (Operator)",
-                 "roles": [wf.ROLE_OPERATOR]},
-        "root": {"password": _ROOT_PASSWORD, "name": "Root (Admin)",
-                 "roles": [wf.ROLE_ADMIN]},
+        "alice": {
+            "password": _ALICE_PASSWORD,
+            "name": "Alice (Approver)",
+            "roles": [wf.ROLE_APPROVER, wf.ROLE_OPERATOR],
+        },
+        "omar": {
+            "password": _OMAR_PASSWORD,
+            "name": "Omar (Operator)",
+            "roles": [wf.ROLE_OPERATOR],
+        },
+        "root": {
+            "password": _ROOT_PASSWORD,
+            "name": "Root (Admin)",
+            "roles": [wf.ROLE_ADMIN],
+        },
     },
 )
 

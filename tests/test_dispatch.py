@@ -10,7 +10,6 @@ from streamlit_dbos import (
     enqueue_workflow,
 )
 
-
 # A policy mirroring the demo: approvers respond, admins manage, approvers/admins
 # start expenses, operators/approvers start everything else.
 DEMO_POLICY = Policy(
@@ -161,17 +160,22 @@ def test_dispatch_cancel_blocked_for_anonymous(fake_client):
 
 def test_dispatch_admin_can_manage(fake_client):
     dispatch_action(
-        fake_client, {"action": "cancel", "workflow_id": "w"},
-        user=ADMIN, policy=DEMO_POLICY,
+        fake_client,
+        {"action": "cancel", "workflow_id": "w"},
+        user=ADMIN,
+        policy=DEMO_POLICY,
     )
     assert fake_client.cancelled == ["w"]
 
 
 def test_dispatch_refresh_allowed_for_anonymous_under_policy(fake_client):
     # refresh is always permitted, even with a policy and no user.
-    assert dispatch_action(
-        fake_client, {"action": "refresh"}, user=None, policy=DEMO_POLICY
-    ) is None
+    assert (
+        dispatch_action(
+            fake_client, {"action": "refresh"}, user=None, policy=DEMO_POLICY
+        )
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +183,13 @@ def test_dispatch_refresh_allowed_for_anonymous_under_policy(fake_client):
 # ---------------------------------------------------------------------------
 def test_enqueue_records_options_and_returns_id(fake_client):
     wid = enqueue_workflow(
-        fake_client, "hitl_queue", "document_routing", "report.pdf",
-        user=OPERATOR, policy=DEMO_POLICY, workflow_id="fixed-id",
+        fake_client,
+        "hitl_queue",
+        "document_routing",
+        "report.pdf",
+        user=OPERATOR,
+        policy=DEMO_POLICY,
+        workflow_id="fixed-id",
     )
     assert wid == "fixed-id"
     assert len(fake_client.enqueued) == 1
@@ -194,8 +203,9 @@ def test_enqueue_records_options_and_returns_id(fake_client):
 
 
 def test_enqueue_generates_id_when_omitted(fake_client):
-    wid = enqueue_workflow(fake_client, "q", "document_routing", user=OPERATOR,
-                           policy=DEMO_POLICY)
+    wid = enqueue_workflow(
+        fake_client, "q", "document_routing", user=OPERATOR, policy=DEMO_POLICY
+    )
     assert wid  # a uuid was generated
     options, _ = fake_client.enqueued[0]
     assert options["workflow_id"] == wid
@@ -211,7 +221,11 @@ def test_enqueue_without_user_omits_auth_options(fake_client):
 
 def test_enqueue_forwards_extra_options(fake_client):
     enqueue_workflow(
-        fake_client, "q", "document_routing", user=ADMIN, policy=DEMO_POLICY,
+        fake_client,
+        "q",
+        "document_routing",
+        user=ADMIN,
+        policy=DEMO_POLICY,
         deduplication_id="dedup-1",
     )
     options, _ = fake_client.enqueued[0]
@@ -222,8 +236,13 @@ def test_enqueue_blocked_by_policy(fake_client):
     # An operator may not start the 'expense' workflow per DEMO_POLICY.
     with pytest.raises(AuthorizationError) as exc:
         enqueue_workflow(
-            fake_client, "hitl_queue", "expense", 10.0, "x@y.z",
-            user=OPERATOR, policy=DEMO_POLICY,
+            fake_client,
+            "hitl_queue",
+            "expense",
+            10.0,
+            "x@y.z",
+            user=OPERATOR,
+            policy=DEMO_POLICY,
         )
     assert "omar" in str(exc.value)
     assert "expense" in str(exc.value)
@@ -233,7 +252,11 @@ def test_enqueue_blocked_by_policy(fake_client):
 def test_enqueue_blocked_for_anonymous(fake_client):
     with pytest.raises(AuthorizationError) as exc:
         enqueue_workflow(
-            fake_client, "q", "document_routing", user=None, policy=DEMO_POLICY,
+            fake_client,
+            "q",
+            "document_routing",
+            user=None,
+            policy=DEMO_POLICY,
         )
     assert "anonymous" in str(exc.value)
     assert fake_client.enqueued == []

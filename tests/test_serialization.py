@@ -3,12 +3,12 @@
 import types
 
 from streamlit_dbos import (
+    _jsonable,
+    _serialize_step,
     hitl_request,
     list_workflow_dicts,
     serialize_workflow,
 )
-from streamlit_dbos import _jsonable, _serialize_step
-
 from tests.conftest import FakeClient
 
 
@@ -184,8 +184,9 @@ def test_list_workflow_dicts_with_steps():
             "b": [],
         },
     )
-    dicts = list_workflow_dicts(client, status="PENDING", name="expense_approval",
-                                limit=10)
+    dicts = list_workflow_dicts(
+        client, status="PENDING", name="expense_approval", limit=10
+    )
     assert [d["id"] for d in dicts] == ["a", "b"]
     assert dicts[0]["steps"][0]["function_name"] == "validate"
     assert dicts[1]["steps"] == []

@@ -22,10 +22,12 @@ Run it::
 
 import os
 import time
-from typing import Any, Dict, List
+from typing import Any
 
 import streamlit as st
+import workflows as wf
 from dbos import DBOSClient
+from demo_auth import AUTH_CONFIG, POLICY
 
 from streamlit_dbos import (
     AuthorizationError,
@@ -37,9 +39,6 @@ from streamlit_dbos import (
     login,
     logout,
 )
-
-import workflows as wf
-from demo_auth import AUTH_CONFIG, POLICY
 
 # ---------------------------------------------------------------------------
 # Tunables
@@ -94,9 +93,9 @@ if user is None:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def collect_pending(workflow_dicts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def collect_pending(workflow_dicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build HITL request dicts for every workflow currently blocked on input."""
-    pending: List[Dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
     for w in workflow_dicts:
         if w["status"] != "PENDING":
             continue
@@ -146,25 +145,37 @@ with st.sidebar:
     st.caption("Enqueued onto the worker via DBOSClient, stamped with your identity.")
     for label, (workflow_name, args) in wf.DEMO_WORKFLOWS.items():
         allowed = POLICY.can_start(user, workflow_name)
-        if st.button(label, use_container_width=True, disabled=not allowed,
-                     help=None if allowed else "Your role can't start this workflow"):
+        if st.button(
+            label,
+            use_container_width=True,
+            disabled=not allowed,
+            help=None if allowed else "Your role can't start this workflow",
+        ):
             # enqueue_workflow checks the policy and attaches the operator's
             # identity/roles so DBOS-native @required_roles is enforced too.
             try:
-                enqueue_workflow(client, wf.QUEUE_NAME, workflow_name, *args,
-                                 user=user, policy=POLICY)
+                enqueue_workflow(
+                    client,
+                    wf.QUEUE_NAME,
+                    workflow_name,
+                    *args,
+                    user=user,
+                    policy=POLICY,
+                )
             except AuthorizationError as exc:
                 st.error(str(exc))
             except Exception as exc:  # pragma: no cover - runtime/DB error
                 st.error(f"Could not start '{label}': {exc}")
             else:
-                time.sleep(SETTLE_DELAY_SECONDS)  # let the worker dequeue + publish HITL
+                time.sleep(
+                    SETTLE_DELAY_SECONDS
+                )  # let the worker dequeue + publish HITL
                 st.rerun()
 
 # Pull the latest workflow state and HITL prompts via the client. If the worker
 # / system DB is unreachable, show an error instead of a raw traceback.
 try:
-    workflow_dicts: List[Dict[str, Any]] = list_workflow_dicts(client, limit=50)
+    workflow_dicts: list[dict[str, Any]] = list_workflow_dicts(client, limit=50)
 except Exception as exc:  # pragma: no cover - runtime/DB error
     st.error(
         "Could not list workflows from the DBOS system database. Is the worker "

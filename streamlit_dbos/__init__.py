@@ -13,7 +13,8 @@ actions the frontend returns (respond / cancel / resume / fork) onto DBOS.
 import logging
 import os
 import uuid
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Union
+from collections.abc import Sequence
+from typing import Any
 
 import streamlit.components.v1 as components
 
@@ -83,17 +84,17 @@ __all__ = [
 # Public component wrapper
 # ---------------------------------------------------------------------------
 def dbos_workflow_panel(
-    workflows: Sequence[Dict[str, Any]],
-    pending: Optional[Sequence[Dict[str, Any]]] = None,
+    workflows: Sequence[dict[str, Any]],
+    pending: Sequence[dict[str, Any]] | None = None,
     *,
     title: str = "DBOS Workflows",
     show_completed: bool = True,
     allow_manage: bool = True,
     allow_respond: bool = True,
-    user: Optional[User] = None,
-    policy: Optional[Policy] = None,
-    key: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
+    user: User | None = None,
+    policy: Policy | None = None,
+    key: str | None = None,
+) -> dict[str, Any] | None:
     """Render the DBOS workflow panel.
 
     Parameters
@@ -129,7 +130,7 @@ def dbos_workflow_panel(
 
     Returns
     -------
-    Optional[dict]
+    dict | None
         ``None`` until the operator interacts, then the most recent action
         dict. Every action carries a monotonically increasing ``nonce`` so you
         can dedupe repeated reruns. Shapes:
@@ -167,11 +168,11 @@ def hitl_request(
     topic: str,
     *,
     type: str = "approval",
-    title: Optional[str] = None,
-    description: Optional[str] = None,
-    options: Optional[List[str]] = None,
-    fields: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
+    title: str | None = None,
+    description: str | None = None,
+    options: list[str] | None = None,
+    fields: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Build a human-in-the-loop request dict for ``pending=``.
 
     ``type`` is one of:
@@ -189,7 +190,7 @@ def hitl_request(
     ``topic`` is the DBOS topic the workflow is ``recv``-ing on; the operator's
     payload is delivered there by :func:`dispatch_action`.
     """
-    req: Dict[str, Any] = {
+    req: dict[str, Any] = {
         "workflow_id": workflow_id,
         "topic": topic,
         "type": type,
@@ -237,7 +238,7 @@ def _jsonable(value: Any) -> Any:
     back to ``str(value)``.
     """
 
-    def _convert(val: Any, depth: int, seen: FrozenSet[int]) -> Any:
+    def _convert(val: Any, depth: int, seen: frozenset[int]) -> Any:
         if val is None or isinstance(val, (bool, int, float, str)):
             return val
         if isinstance(val, (dict, list, tuple)):
@@ -250,8 +251,7 @@ def _jsonable(value: Any) -> Any:
             child_seen = seen | {id(val)}
             if isinstance(val, dict):
                 return {
-                    str(k): _convert(v, depth + 1, child_seen)
-                    for k, v in val.items()
+                    str(k): _convert(v, depth + 1, child_seen) for k, v in val.items()
                 }
             return [_convert(v, depth + 1, child_seen) for v in val]
         return str(val)
@@ -259,7 +259,7 @@ def _jsonable(value: Any) -> Any:
     return _convert(value, 0, frozenset())
 
 
-def _serialize_step(step: Any) -> Dict[str, Any]:
+def _serialize_step(step: Any) -> dict[str, Any]:
     """Serialize a DBOS ``StepInfo`` (a TypedDict / mapping) into JSON."""
     get = step.get if hasattr(step, "get") else (lambda k, d=None: getattr(step, k, d))
     err = get("error")
@@ -275,8 +275,8 @@ def _serialize_step(step: Any) -> Dict[str, Any]:
 
 
 def serialize_workflow(
-    status: Any, steps: Optional[Sequence[Any]] = None
-) -> Dict[str, Any]:
+    status: Any, steps: Sequence[Any] | None = None
+) -> dict[str, Any]:
     """Serialize a DBOS ``WorkflowStatus`` (+ optional ``StepInfo`` list) into
     the dict shape consumed by :func:`dbos_workflow_panel`."""
     err = getattr(status, "error", None)
@@ -297,12 +297,12 @@ def serialize_workflow(
 def list_workflow_dicts(
     client: Any,
     *,
-    status: Optional[Union[str, List[str]]] = None,
-    name: Optional[Union[str, List[str]]] = None,
+    status: str | list[str] | None = None,
+    name: str | list[str] | None = None,
     limit: int = 50,
     with_steps: bool = True,
     sort_desc: bool = True,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Query DBOS and return workflows already serialized for the panel.
 
     Thin convenience wrapper over ``client.list_workflows`` +
@@ -318,9 +318,9 @@ def list_workflow_dicts(
     statuses = client.list_workflows(
         status=status, name=name, limit=limit, sort_desc=sort_desc
     )
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for s in statuses:
-        steps: List[Any] = []
+        steps: list[Any] = []
         if with_steps:
             # One workflow whose steps can't be fetched (e.g. a transient
             # system-DB hiccup, or a workflow that vanished mid-listing) must not
@@ -329,8 +329,7 @@ def list_workflow_dicts(
                 steps = client.list_workflow_steps(s.workflow_id)
             except Exception:  # noqa: BLE001 — defensive: never fail the listing
                 logger.warning(
-                    "Failed to list steps for workflow %s; "
-                    "falling back to no steps.",
+                    "Failed to list steps for workflow %s; falling back to no steps.",
                     getattr(s, "workflow_id", "<unknown>"),
                     exc_info=True,
                 )
@@ -347,9 +346,9 @@ def enqueue_workflow(
     queue_name: str,
     workflow_name: str,
     *args: Any,
-    user: Optional[User] = None,
-    policy: Optional[Policy] = None,
-    workflow_id: Optional[str] = None,
+    user: User | None = None,
+    policy: Policy | None = None,
+    workflow_id: str | None = None,
     **enqueue_options: Any,
 ) -> str:
     """Enqueue a workflow by name, attaching the operator's identity.
@@ -375,11 +374,9 @@ def enqueue_workflow(
 
     if policy is not None and not policy.can_start(user, workflow_name):
         who = user.label if user is not None else "anonymous"
-        raise AuthorizationError(
-            f"{who} is not permitted to start '{workflow_name}'."
-        )
+        raise AuthorizationError(f"{who} is not permitted to start '{workflow_name}'.")
 
-    options: Dict[str, Any] = {
+    options: dict[str, Any] = {
         "queue_name": queue_name,
         "workflow_name": workflow_name,
         "workflow_id": workflow_id or str(uuid.uuid4()),
@@ -405,11 +402,11 @@ def enqueue_workflow(
 # ---------------------------------------------------------------------------
 def dispatch_action(
     client: Any,
-    action: Optional[Dict[str, Any]],
+    action: dict[str, Any] | None,
     *,
-    user: Optional[User] = None,
-    policy: Optional[Policy] = None,
-) -> Optional[str]:
+    user: User | None = None,
+    policy: Policy | None = None,
+) -> str | None:
     """Apply an action returned by :func:`dbos_workflow_panel` to DBOS.
 
     Returns a short human-readable message describing what happened, or

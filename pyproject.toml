@@ -20,12 +20,15 @@ name = "streamlit-dbos"
 version = "0.1.0"
 description = "A Streamlit custom component for visualizing and driving DBOS durable workflows, with human-in-the-loop (HITL) support."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "streamlit-dbos contributors" }]
 keywords = ["streamlit", "dbos", "workflows", "human-in-the-loop", "durable"]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "License :: OSI Approved :: MIT License",
     "Framework :: Streamlit",
     "Operating System :: OS Independent",
@@ -59,7 +62,7 @@ streamlit_dbos = ["py.typed", "frontend/build/**/*"]
 # ---------------------------------------------------------------------------
 [tool.ruff]
 line-length = 88
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 # E/F: pycodestyle + pyflakes, I: isort, UP: pyupgrade, B: flake8-bugbear.
@@ -73,7 +76,7 @@ ignore = [
 # mypy — static type checking
 # ---------------------------------------------------------------------------
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 warn_unused_ignores = true
 # streamlit/dbos ship no type stubs we rely on; don't fail on their imports.
 ignore_missing_imports = true

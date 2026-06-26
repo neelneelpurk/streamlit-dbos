@@ -12,7 +12,7 @@ Both processes talk to the same DBOS system database (``SYSTEM_DATABASE_URL``).
 """
 
 import os
-from typing import Any, Dict, Tuple
+from typing import Any
 
 from dbos import DBOS, Queue
 
@@ -138,8 +138,12 @@ def onboarding(candidate: str) -> str:
             "title": f"Finalize onboarding for {candidate}",
             "description": "Fill in the starting details to complete onboarding.",
             "fields": [
-                {"name": "team", "label": "Team", "type": "select",
-                 "options": ["Platform", "Growth", "Research"]},
+                {
+                    "name": "team",
+                    "label": "Team",
+                    "type": "select",
+                    "options": ["Platform", "Growth", "Research"],
+                },
                 {"name": "level", "label": "Level", "type": "number", "default": 3},
                 {"name": "remote", "label": "Remote?", "type": "checkbox"},
                 {"name": "notes", "label": "Notes", "type": "textarea"},
@@ -155,7 +159,7 @@ def onboarding(candidate: str) -> str:
 
 
 # Maps the buttons in the UI to (workflow_name, args) for client enqueue.
-DEMO_WORKFLOWS: Dict[str, Tuple[str, Tuple[Any, ...]]] = {
+DEMO_WORKFLOWS: dict[str, tuple[str, tuple[Any, ...]]] = {
     "Expense approval": (WF_EXPENSE, (248.50, "alex@corp.com")),
     "Document routing": (WF_ROUTING, ("Q3-roadmap.pdf",)),
     "Onboarding": (WF_ONBOARDING, ("Jordan Lee",)),

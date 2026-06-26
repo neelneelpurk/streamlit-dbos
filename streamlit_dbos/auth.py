@@ -41,7 +41,7 @@ import hashlib
 import hmac
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # Library-style logger: no handlers / basicConfig here so the hosting app stays
 # in control of logging. NEVER log secrets (passwords / hashes) through this.
@@ -56,15 +56,15 @@ class User:
     """An authenticated operator."""
 
     username: str
-    roles: List[str] = field(default_factory=list)
-    display_name: Optional[str] = None
-    email: Optional[str] = None
+    roles: list[str] = field(default_factory=list)
+    display_name: str | None = None
+    email: str | None = None
 
     @property
     def label(self) -> str:
         return self.display_name or self.username
 
-    def has_any_role(self, roles: List[str]) -> bool:
+    def has_any_role(self, roles: list[str]) -> bool:
         return any(r in self.roles for r in roles)
 
 
@@ -77,15 +77,13 @@ class Policy:
     to the roles allowed to start it.
     """
 
-    start: Dict[str, List[str]] = field(default_factory=lambda: {"*": ["*"]})
-    respond: List[str] = field(default_factory=lambda: ["*"])
-    manage: List[str] = field(default_factory=lambda: ["*"])
-    admin_roles: List[str] = field(default_factory=list)
+    start: dict[str, list[str]] = field(default_factory=lambda: {"*": ["*"]})
+    respond: list[str] = field(default_factory=lambda: ["*"])
+    manage: list[str] = field(default_factory=lambda: ["*"])
+    admin_roles: list[str] = field(default_factory=list)
 
     # -- internals --
-    def _allowed(
-        self, user: Optional["User"], allowed_roles: Optional[List[str]]
-    ) -> bool:
+    def _allowed(self, user: User | None, allowed_roles: list[str] | None) -> bool:
         if user is None:
             return False
         if self.admin_roles and user.has_any_role(self.admin_roles):
@@ -99,17 +97,17 @@ class Policy:
         return user.has_any_role(allowed_roles)
 
     # -- public checks --
-    def can_start(self, user: Optional["User"], workflow_name: str) -> bool:
+    def can_start(self, user: User | None, workflow_name: str) -> bool:
         allowed = self.start.get(workflow_name, self.start.get("*", []))
         return self._allowed(user, allowed)
 
-    def can_respond(self, user: Optional["User"]) -> bool:
+    def can_respond(self, user: User | None) -> bool:
         return self._allowed(user, self.respond)
 
-    def can_manage(self, user: Optional["User"]) -> bool:
+    def can_manage(self, user: User | None) -> bool:
         return self._allowed(user, self.manage)
 
-    def can(self, user: Optional["User"], action: str) -> bool:
+    def can(self, user: User | None, action: str) -> bool:
         """Check a panel action name: respond / cancel / resume / fork."""
         if action == "respond":
             return self.can_respond(user)
@@ -153,10 +151,10 @@ class AuthConfig:
     """
 
     backend: str = "credentials"
-    users: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    users: dict[str, dict[str, Any]] = field(default_factory=dict)
     oidc_roles_claim: str = "roles"
     oidc_username_claim: str = "email"
-    default_roles: List[str] = field(default_factory=list)
+    default_roles: list[str] = field(default_factory=list)
     title: str = "Sign in"
 
 
@@ -167,9 +165,7 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def verify_credentials(
-    config: AuthConfig, username: str, password: str
-) -> Optional[User]:
+def verify_credentials(config: AuthConfig, username: str, password: str) -> User | None:
     """Verify a username / password against ``config.users``.
 
     Returns a :class:`User` on success, or ``None``. Uses constant-time
@@ -203,7 +199,7 @@ def verify_credentials(
     )
 
 
-def _roles_from_claim(value: Any) -> List[str]:
+def _roles_from_claim(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
@@ -219,7 +215,7 @@ def _roles_from_claim(value: Any) -> List[str]:
 _SESSION_KEY = "_dbos_auth_user"
 
 
-def current_user() -> Optional[User]:
+def current_user() -> User | None:
     """Return the operator authenticated in this session, or ``None``.
 
     Safe to call without Streamlit installed (returns ``None``).
@@ -241,7 +237,7 @@ def logout() -> None:
         st.logout()
 
 
-def login(config: AuthConfig) -> Optional[User]:
+def login(config: AuthConfig) -> User | None:
     """Authenticate the current Streamlit session.
 
     Renders the appropriate login UI and returns the :class:`User` once
@@ -264,7 +260,7 @@ def login(config: AuthConfig) -> Optional[User]:
     return _login_credentials(config)
 
 
-def _login_oidc(config: AuthConfig) -> Optional[User]:
+def _login_oidc(config: AuthConfig) -> User | None:
     import streamlit as st
 
     user_obj = getattr(st, "user", None)
@@ -301,7 +297,7 @@ def _login_oidc(config: AuthConfig) -> Optional[User]:
     return user
 
 
-def _login_credentials(config: AuthConfig) -> Optional[User]:
+def _login_credentials(config: AuthConfig) -> User | None:
     import streamlit as st
 
     st.subheader(config.title)
