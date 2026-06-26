@@ -10,9 +10,10 @@ the component to the DBOS runtime: they serialize ``WorkflowStatus`` /
 actions the frontend returns (respond / cancel / resume / fork) onto DBOS.
 """
 
+import logging
 import os
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Union
 
 import streamlit.components.v1 as components
 
@@ -26,6 +27,17 @@ from .auth import (
     logout,
     verify_credentials,
 )
+
+# ---------------------------------------------------------------------------
+# Module logger
+#
+# Library style: we attach a named logger but never configure handlers or call
+# ``logging.basicConfig`` — that is the responsibility of the host application.
+# Without configuration these records are simply discarded (or surfaced by the
+# host's logging setup, e.g. Streamlit's), so importing this package stays a
+# silent, side-effect-free operation.
+# ---------------------------------------------------------------------------
+logger = logging.getLogger("streamlit_dbos")
 
 # ---------------------------------------------------------------------------
 # Component declaration
@@ -196,15 +208,55 @@ def hitl_request(
 # ---------------------------------------------------------------------------
 # Serialization helpers (DBOS -> JSON for the frontend)
 # ---------------------------------------------------------------------------
+# Upper bound on how deeply :func:`_jsonable` will recurse before substituting a
+# placeholder. Workflow outputs are normally shallow; this is a safety net so a
+# pathologically nested (or maliciously crafted) value can never exhaust the
+# Python recursion limit while being serialized for the frontend.
+_JSONABLE_MAX_DEPTH = 200
+
+# Placeholders substituted in place of values that can't be safely serialized.
+_JSONABLE_CIRCULAR = "<circular>"
+_JSONABLE_TOO_DEEP = "<max-depth-exceeded>"
+
+
 def _jsonable(value: Any) -> Any:
-    """Best-effort conversion of an arbitrary value into something JSON-safe."""
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
-    return str(value)
+    """Best-effort conversion of an arbitrary value into something JSON-safe.
+
+    Recursion into dicts/lists/tuples is bounded so the function can never
+    infinite-loop on a self-referential container or hit Python's recursion
+    limit on a pathologically deep one:
+
+    - A container already being serialized higher up the call stack (a cycle)
+      is replaced with the string ``"<circular>"``.
+    - Nesting deeper than :data:`_JSONABLE_MAX_DEPTH` levels is replaced with
+      the string ``"<max-depth-exceeded>"``.
+
+    These guards only ever trip on genuinely cyclic or extraordinarily deep
+    input; ordinary scalars, dicts, lists and tuples serialize exactly as
+    before. Non-JSON scalars (and any container that exceeds the guards) fall
+    back to ``str(value)``.
+    """
+
+    def _convert(val: Any, depth: int, seen: FrozenSet[int]) -> Any:
+        if val is None or isinstance(val, (bool, int, float, str)):
+            return val
+        if isinstance(val, (dict, list, tuple)):
+            # Cycle detection by container identity (ids of the ancestor
+            # containers currently on the recursion stack).
+            if id(val) in seen:
+                return _JSONABLE_CIRCULAR
+            if depth >= _JSONABLE_MAX_DEPTH:
+                return _JSONABLE_TOO_DEEP
+            child_seen = seen | {id(val)}
+            if isinstance(val, dict):
+                return {
+                    str(k): _convert(v, depth + 1, child_seen)
+                    for k, v in val.items()
+                }
+            return [_convert(v, depth + 1, child_seen) for v in val]
+        return str(val)
+
+    return _convert(value, 0, frozenset())
 
 
 def _serialize_step(step: Any) -> Dict[str, Any]:
@@ -268,7 +320,21 @@ def list_workflow_dicts(
     )
     out: List[Dict[str, Any]] = []
     for s in statuses:
-        steps = client.list_workflow_steps(s.workflow_id) if with_steps else []
+        steps: List[Any] = []
+        if with_steps:
+            # One workflow whose steps can't be fetched (e.g. a transient
+            # system-DB hiccup, or a workflow that vanished mid-listing) must not
+            # break the whole panel: degrade to an empty step list for it.
+            try:
+                steps = client.list_workflow_steps(s.workflow_id)
+            except Exception:  # noqa: BLE001 — defensive: never fail the listing
+                logger.warning(
+                    "Failed to list steps for workflow %s; "
+                    "falling back to no steps.",
+                    getattr(s, "workflow_id", "<unknown>"),
+                    exc_info=True,
+                )
+                steps = []
         out.append(serialize_workflow(s, steps))
     return out
 
@@ -296,8 +362,17 @@ def enqueue_workflow(
     If a ``policy`` is supplied it is checked first; an :class:`AuthorizationError`
     is raised when ``user`` may not start ``workflow_name``.
 
+    ``queue_name`` and ``workflow_name`` must each be a non-empty string; a
+    :class:`ValueError` is raised otherwise (clearly-invalid input would
+    otherwise be forwarded to the client and fail more obscurely downstream).
+
     Returns the new workflow's id.
     """
+    if not isinstance(queue_name, str) or not queue_name:
+        raise ValueError("queue_name must be a non-empty string.")
+    if not isinstance(workflow_name, str) or not workflow_name:
+        raise ValueError("workflow_name must be a non-empty string.")
+
     if policy is not None and not policy.can_start(user, workflow_name):
         who = user.label if user is not None else "anonymous"
         raise AuthorizationError(
@@ -315,6 +390,13 @@ def enqueue_workflow(
     options.update(enqueue_options)
 
     handle = client.enqueue(options, *args)
+    logger.info(
+        "Enqueued workflow %s (%s) on queue %s as %s",
+        options["workflow_id"],
+        workflow_name,
+        queue_name,
+        user.label if user is not None else "anonymous",
+    )
     return handle.workflow_id
 
 
@@ -332,6 +414,11 @@ def dispatch_action(
 
     Returns a short human-readable message describing what happened, or
     ``None`` for no-ops (``None`` action or ``refresh``).
+
+    A ``respond`` / ``cancel`` / ``resume`` / ``fork`` action whose
+    ``workflow_id`` is missing or falsy is ignored (the client is never called
+    with ``None``); the returned message is ``f"Ignored {kind}: missing
+    workflow_id"``.
 
     For ``respond`` actions, the operator's ``payload`` is delivered to the
     waiting workflow with ``client.send(workflow_id, payload, topic)`` — the
@@ -367,20 +454,33 @@ def dispatch_action(
 
     if kind == "refresh":
         return None
+
+    # The four workflow-targeting actions require a workflow id. Guard against a
+    # malformed action (e.g. a stale/partial dict from the frontend) so we never
+    # hand ``None`` to the client and trigger an opaque failure.
+    if kind in ("respond", "cancel", "resume", "fork") and not workflow_id:
+        msg = f"Ignored {kind}: missing workflow_id"
+        logger.warning(msg)
+        return msg
+
     if kind == "respond":
         payload = action.get("payload")
         if user is not None and isinstance(payload, dict):
             payload = {**payload, "_actor": user.username, "_roles": list(user.roles)}
         client.send(workflow_id, payload, action.get("topic"))
         actor = f" by {user.label}" if user is not None else ""
+        logger.info("Sent response to workflow %s%s", workflow_id, actor)
         return f"Sent response to workflow {workflow_id}{actor}"
     if kind == "cancel":
         client.cancel_workflow(workflow_id)
+        logger.info("Cancelled workflow %s", workflow_id)
         return f"Cancelled workflow {workflow_id}"
     if kind == "resume":
         client.resume_workflow(workflow_id)
+        logger.info("Resumed workflow %s", workflow_id)
         return f"Resumed workflow {workflow_id}"
     if kind == "fork":
         handle = client.fork_workflow(workflow_id, 0)
+        logger.info("Forked workflow %s -> %s", workflow_id, handle.workflow_id)
         return f"Forked workflow {workflow_id} -> {handle.workflow_id}"
     return f"Unknown action: {kind}"
