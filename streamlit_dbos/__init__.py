@@ -442,8 +442,11 @@ def dispatch_action(
     if not action:
         return None
 
-    kind = action.get("action")
-    workflow_id = action.get("workflow_id")
+    # `action` is dict[str, Any], so these values are genuinely Any; annotate as
+    # such so mypy doesn't widen them to `Any | None` (from dict.get's overload)
+    # and reject passing `kind` to the str-typed Policy.can / client calls.
+    kind: Any = action.get("action")
+    workflow_id: Any = action.get("workflow_id")
 
     if policy is not None and not policy.can(user, kind):
         who = user.label if user is not None else "anonymous"

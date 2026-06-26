@@ -76,7 +76,10 @@ ignore = [
 # mypy — static type checking
 # ---------------------------------------------------------------------------
 [tool.mypy]
-python_version = "3.10"
+# No python_version pin: mypy targets the interpreter it runs under, so each
+# CI job (3.10/3.11/3.12) type-checks under its own version. Pinning an older
+# target also makes mypy reject newer third-party stubs that use syntax from a
+# later Python (e.g. numpy's PEP 695 `type` aliases on the 3.12 runner).
 warn_unused_ignores = true
 # streamlit/dbos ship no type stubs we rely on; don't fail on their imports.
 ignore_missing_imports = true
