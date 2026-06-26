@@ -21,14 +21,31 @@ This module gives a Streamlit app two cooperating layers:
 
 Everything here is optional — the component works fine without auth. Wire it up
 only ``if someone wants to set up authentication and authorization``.
+
+SECURITY
+--------
+The ``"credentials"`` backend is intentionally lightweight: it verifies
+username / password pairs from an in-process ``users`` mapping. It is best
+suited to low-sensitivity / internal consoles, not as a general-purpose
+identity store. When you do use it, prefer per-user ``password_hash`` (sha256
+hex) over plaintext ``password`` so secrets aren't kept in clear text in your
+config or secrets store. For production — anything internet-facing or holding
+sensitive data — prefer the ``"oidc"`` backend, which delegates authentication
+(and MFA, password policy, session management, account recovery, etc.) to your
+identity provider rather than this module. Passwords are never logged.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
+
+# Library-style logger: no handlers / basicConfig here so the hosting app stays
+# in control of logging. NEVER log secrets (passwords / hashes) through this.
+logger = logging.getLogger("streamlit_dbos.auth")
 
 
 # ---------------------------------------------------------------------------
@@ -39,15 +56,15 @@ class User:
     """An authenticated operator."""
 
     username: str
-    roles: List[str] = field(default_factory=list)
-    display_name: Optional[str] = None
-    email: Optional[str] = None
+    roles: list[str] = field(default_factory=list)
+    display_name: str | None = None
+    email: str | None = None
 
     @property
     def label(self) -> str:
         return self.display_name or self.username
 
-    def has_any_role(self, roles: List[str]) -> bool:
+    def has_any_role(self, roles: list[str]) -> bool:
         return any(r in self.roles for r in roles)
 
 
@@ -60,33 +77,37 @@ class Policy:
     to the roles allowed to start it.
     """
 
-    start: Dict[str, List[str]] = field(default_factory=lambda: {"*": ["*"]})
-    respond: List[str] = field(default_factory=lambda: ["*"])
-    manage: List[str] = field(default_factory=lambda: ["*"])
-    admin_roles: List[str] = field(default_factory=list)
+    start: dict[str, list[str]] = field(default_factory=lambda: {"*": ["*"]})
+    respond: list[str] = field(default_factory=lambda: ["*"])
+    manage: list[str] = field(default_factory=lambda: ["*"])
+    admin_roles: list[str] = field(default_factory=list)
 
     # -- internals --
-    def _allowed(self, user: Optional["User"], allowed_roles: List[str]) -> bool:
+    def _allowed(self, user: User | None, allowed_roles: list[str] | None) -> bool:
         if user is None:
             return False
         if self.admin_roles and user.has_any_role(self.admin_roles):
             return True
+        # An admin always passes above; otherwise a missing/empty allow-list
+        # grants nothing (deny by default).
+        if not allowed_roles:
+            return False
         if "*" in allowed_roles:
             return True
         return user.has_any_role(allowed_roles)
 
     # -- public checks --
-    def can_start(self, user: Optional["User"], workflow_name: str) -> bool:
+    def can_start(self, user: User | None, workflow_name: str) -> bool:
         allowed = self.start.get(workflow_name, self.start.get("*", []))
         return self._allowed(user, allowed)
 
-    def can_respond(self, user: Optional["User"]) -> bool:
+    def can_respond(self, user: User | None) -> bool:
         return self._allowed(user, self.respond)
 
-    def can_manage(self, user: Optional["User"]) -> bool:
+    def can_manage(self, user: User | None) -> bool:
         return self._allowed(user, self.manage)
 
-    def can(self, user: Optional["User"], action: str) -> bool:
+    def can(self, user: User | None, action: str) -> bool:
         """Check a panel action name: respond / cancel / resume / fork."""
         if action == "respond":
             return self.can_respond(user)
@@ -130,10 +151,10 @@ class AuthConfig:
     """
 
     backend: str = "credentials"
-    users: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    users: dict[str, dict[str, Any]] = field(default_factory=dict)
     oidc_roles_claim: str = "roles"
     oidc_username_claim: str = "email"
-    default_roles: List[str] = field(default_factory=list)
+    default_roles: list[str] = field(default_factory=list)
     title: str = "Sign in"
 
 
@@ -144,28 +165,32 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def verify_credentials(
-    config: AuthConfig, username: str, password: str
-) -> Optional[User]:
+def verify_credentials(config: AuthConfig, username: str, password: str) -> User | None:
     """Verify a username / password against ``config.users``.
 
     Returns a :class:`User` on success, or ``None``. Uses constant-time
     comparison and always hashes, so timing doesn't reveal whether the username
-    exists.
+    exists. The username is whitespace-normalized before lookup; an empty
+    username still runs the dummy-hash comparison (no early return) so timing
+    behaviour is uniform. Passwords are never logged.
     """
-    record = config.users.get(username) or {}
+    username = str(username or "").strip()
+    record = (config.users.get(username) or {}) if username else {}
     stored_hash = record.get("password_hash")
     if stored_hash is None and "password" in record:
         stored_hash = _sha256(record["password"])
-    # Compare against a dummy hash when the user is unknown to avoid leaking
-    # existence via timing.
+    # Compare against a dummy hash when the user is unknown (or the username is
+    # empty) to avoid leaking existence via timing — always hash, never early
+    # return before the comparison.
     expected = stored_hash or _sha256("\x00 nonexistent \x00")
-    ok = hmac.compare_digest(expected, _sha256(password)) and bool(record)
+    ok = hmac.compare_digest(expected, _sha256(password or "")) and bool(record)
     if not ok:
+        logger.warning("auth failure for %r", username)
         return None
     roles = list(record.get("roles", [])) + [
         r for r in config.default_roles if r not in record.get("roles", [])
     ]
+    logger.info("auth success for %s", username)
     return User(
         username=username,
         roles=roles,
@@ -174,7 +199,7 @@ def verify_credentials(
     )
 
 
-def _roles_from_claim(value: Any) -> List[str]:
+def _roles_from_claim(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
@@ -190,7 +215,7 @@ def _roles_from_claim(value: Any) -> List[str]:
 _SESSION_KEY = "_dbos_auth_user"
 
 
-def current_user() -> Optional[User]:
+def current_user() -> User | None:
     """Return the operator authenticated in this session, or ``None``.
 
     Safe to call without Streamlit installed (returns ``None``).
@@ -212,7 +237,7 @@ def logout() -> None:
         st.logout()
 
 
-def login(config: AuthConfig) -> Optional[User]:
+def login(config: AuthConfig) -> User | None:
     """Authenticate the current Streamlit session.
 
     Renders the appropriate login UI and returns the :class:`User` once
@@ -235,23 +260,31 @@ def login(config: AuthConfig) -> Optional[User]:
     return _login_credentials(config)
 
 
-def _login_oidc(config: AuthConfig) -> Optional[User]:
+def _login_oidc(config: AuthConfig) -> User | None:
     import streamlit as st
 
     user_obj = getattr(st, "user", None)
-    if not getattr(user_obj, "is_logged_in", False):
+    if user_obj is None or not getattr(user_obj, "is_logged_in", False):
         st.subheader(config.title)
         st.write("Please sign in to continue.")
         st.button("Log in", type="primary", on_click=st.login)
         return None
 
     def _claim(name: str) -> Any:
+        if user_obj is None or not name:
+            return None
         try:
             return user_obj.get(name)  # st.user supports mapping access
         except Exception:
             return getattr(user_obj, name, None)
 
-    username = _claim(config.oidc_username_claim) or _claim("email") or "user"
+    username = _claim(config.oidc_username_claim)
+    if not username:
+        logger.warning(
+            "OIDC username claim %r missing; falling back to email/'user'",
+            config.oidc_username_claim,
+        )
+        username = _claim("email") or "user"
     roles = _roles_from_claim(_claim(config.oidc_roles_claim))
     roles += [r for r in config.default_roles if r not in roles]
     user = User(
@@ -264,7 +297,7 @@ def _login_oidc(config: AuthConfig) -> Optional[User]:
     return user
 
 
-def _login_credentials(config: AuthConfig) -> Optional[User]:
+def _login_credentials(config: AuthConfig) -> User | None:
     import streamlit as st
 
     st.subheader(config.title)
@@ -273,7 +306,7 @@ def _login_credentials(config: AuthConfig) -> Optional[User]:
         password = st.text_input("Password", type="password")
         submitted = st.form_submit_button("Sign in", type="primary")
     if submitted:
-        user = verify_credentials(config, username, password)
+        user = verify_credentials(config, (username or "").strip(), password)
         if user is None:
             st.error("Invalid username or password.")
             return None

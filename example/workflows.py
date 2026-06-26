@@ -12,6 +12,7 @@ Both processes talk to the same DBOS system database (``SYSTEM_DATABASE_URL``).
 """
 
 import os
+from typing import Any
 
 from dbos import DBOS, Queue
 
@@ -53,13 +54,23 @@ ROLE_ADMIN = "admin"
 # ---------------------------------------------------------------------------
 @DBOS.step()
 def _record(kind: str, detail: str) -> str:
-    """A trivial durable step (stands in for real side-effecting work)."""
+    """A trivial durable step (stands in for real side-effecting work).
+
+    Each call is checkpointed by DBOS, so on recovery completed steps are not
+    re-run. Returns a human-readable ``"<kind>: <detail>"`` summary.
+    """
     return f"{kind}: {detail}"
 
 
 @DBOS.workflow(name=WF_EXPENSE)
 @DBOS.required_roles([ROLE_APPROVER, ROLE_ADMIN])
 def expense_approval(amount: float, submitter: str) -> str:
+    """Human-in-the-loop expense approval.
+
+    Publishes an approval prompt via ``set_event`` then blocks on ``recv`` until
+    an operator answers (or an hour elapses). Returns one of the ``APPROVED`` /
+    ``REJECTED`` / ``TIMED OUT`` strings the UI and tests assert on.
+    """
     # DBOS-native authorization: the worker restores the identity attached at
     # enqueue time, and raises DBOSNotAuthorizedError here unless the caller
     # holds the 'approver' or 'admin' role. Enforced even if the UI is bypassed.
@@ -85,6 +96,11 @@ def expense_approval(amount: float, submitter: str) -> str:
 
 @DBOS.workflow(name=WF_ROUTING)
 def document_routing(doc_name: str) -> str:
+    """Human-in-the-loop document routing.
+
+    Advertises a ``choice`` prompt and waits for the operator to pick the owning
+    team, then returns the ``ROUTED`` / ``TIMED OUT`` result string.
+    """
     _record("ingest", doc_name)
     DBOS.set_event(
         STATUS_KEY,
@@ -107,6 +123,12 @@ def document_routing(doc_name: str) -> str:
 
 @DBOS.workflow(name=WF_ONBOARDING)
 def onboarding(candidate: str) -> str:
+    """Human-in-the-loop onboarding.
+
+    Advertises a multi-field ``form`` prompt and waits for the operator to fill
+    in the starting details, then returns the ``ONBOARDED`` / ``TIMED OUT``
+    result string.
+    """
     _record("create-account", candidate)
     DBOS.set_event(
         STATUS_KEY,
@@ -116,8 +138,12 @@ def onboarding(candidate: str) -> str:
             "title": f"Finalize onboarding for {candidate}",
             "description": "Fill in the starting details to complete onboarding.",
             "fields": [
-                {"name": "team", "label": "Team", "type": "select",
-                 "options": ["Platform", "Growth", "Research"]},
+                {
+                    "name": "team",
+                    "label": "Team",
+                    "type": "select",
+                    "options": ["Platform", "Growth", "Research"],
+                },
                 {"name": "level", "label": "Level", "type": "number", "default": 3},
                 {"name": "remote", "label": "Remote?", "type": "checkbox"},
                 {"name": "notes", "label": "Notes", "type": "textarea"},
@@ -133,7 +159,7 @@ def onboarding(candidate: str) -> str:
 
 
 # Maps the buttons in the UI to (workflow_name, args) for client enqueue.
-DEMO_WORKFLOWS = {
+DEMO_WORKFLOWS: dict[str, tuple[str, tuple[Any, ...]]] = {
     "Expense approval": (WF_EXPENSE, (248.50, "alex@corp.com")),
     "Document routing": (WF_ROUTING, ("Q3-roadmap.pdf",)),
     "Onboarding": (WF_ONBOARDING, ("Jordan Lee",)),

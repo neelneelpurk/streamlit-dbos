@@ -1,5 +1,10 @@
 # streamlit-dbos
 
+[![CI](https://github.com/neelneelpurk/streamlit-dbos/actions/workflows/ci.yml/badge.svg)](https://github.com/neelneelpurk/streamlit-dbos/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/downloads/)
+[![PyPI](https://img.shields.io/pypi/v/streamlit-dbos.svg)](https://pypi.org/project/streamlit-dbos/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A **bidirectional [Streamlit](https://streamlit.io) custom component** for
 visualizing and driving [DBOS](https://dbos.dev) durable workflows — with
 first-class **human-in-the-loop (HITL)** support.
@@ -83,7 +88,12 @@ surface.
 pip install -r requirements.txt   # streamlit + dbos
 # or, to install the component itself:
 pip install -e .
+
+# developer install — pytest / ruff / mypy / dbos for tests + linting
+pip install -e ".[dev]"
 ```
+
+A virtualenv is recommended so the install stays isolated from system packages.
 
 The package ships with the frontend prebuilt (`streamlit_dbos/frontend/build`),
 so no Node toolchain is required to *use* it.
@@ -319,13 +329,18 @@ the wiring.
 
 ## Developing the frontend
 
-The frontend is a React + TypeScript app under `streamlit_dbos/frontend`.
+The frontend is a React + TypeScript app under `streamlit_dbos/frontend`. It is
+built with [Create React App](https://create-react-app.dev) (`react-scripts`),
+which is in maintenance mode.
 
 ```bash
 cd streamlit_dbos/frontend
 npm install
 npm start            # dev server on :3001
 ```
+
+Type-checking and linting are also available — `npm run typecheck` (TypeScript)
+and `npm run lint` (ESLint) — for catching errors before a build.
 
 Then set `_RELEASE = False` in `streamlit_dbos/__init__.py` to load the live dev
 server. To ship, build and flip `_RELEASE` back to `True`:
@@ -336,16 +351,43 @@ npm run build        # emits streamlit_dbos/frontend/build
 
 ## Tests
 
-A headless end-to-end test spawns the real worker process and drives it purely
-through a `DBOSClient` (SQLite, no browser), exercising the full lifecycle —
-enqueue → observe → HITL handshake → dispatch → cancel — plus the auth layers
-(UI-side policy gating, DBOS-native `@required_roles` blocking, identity
-stamping):
+The test suite lives under [`tests/`](tests/) and runs with `pytest`. Install
+the dev extras, then run the fast suite:
 
 ```bash
-python example/smoke_test.py     # end-to-end (spawns the worker)
-python example/test_auth.py      # fast pure-logic auth/policy unit tests
+pip install -e ".[dev]"          # pytest / ruff / mypy / dbos
+pytest                           # fast pure-logic auth/policy unit tests
 ```
+
+A headless end-to-end test (marked `integration`) spawns the real worker process
+and drives it purely through a `DBOSClient` (SQLite, no browser), exercising the
+full lifecycle — enqueue → observe → HITL handshake → dispatch → cancel — plus
+the auth layers (UI-side policy gating, DBOS-native `@required_roles` blocking,
+identity stamping):
+
+```bash
+pytest -m integration            # end-to-end (spawns the worker)
+```
+
+## Production deployment
+
+The demo runs everything on one host against SQLite. For a real deployment:
+
+- **Use Postgres, not SQLite.** Point `DBOS_SYSTEM_DATABASE_URL` at a Postgres
+  instance so the worker and *every* Streamlit replica share one system
+  database. SQLite is single-host only.
+- **Run the worker as a managed, long-running service** (systemd unit or a
+  container) that stays up independently of Streamlit. It owns workflow
+  execution; Streamlit only observes and drives it.
+- **Scale Streamlit horizontally.** The app is a stateless `DBOSClient` against
+  the system DB, so you can run as many Streamlit replicas as you need behind a
+  load balancer — they all see and drive the same workflows.
+- **Don't store plaintext passwords.** Use `password_hash` (sha256) with the
+  `credentials` backend, or the `oidc` backend, and rely on the **three-layer**
+  policy enforcement: UI gating, server-side checks in `dispatch_action` /
+  `enqueue_workflow`, and DBOS-native `@DBOS.required_roles` at execution time.
+- **Ship with `_RELEASE = True`** so the prebuilt frontend assets are served (no
+  Node dev server in production).
 
 ## Notes & limitations
 
@@ -356,14 +398,23 @@ python example/test_auth.py      # fast pure-logic auth/policy unit tests
 - **Database:** the demo uses DBOS's **SQLite** system database (no server
   needed), shared by the worker and the client via `DBOS_SYSTEM_DATABASE_URL`.
   SQLite is fine for a single-host demo (one worker + one or more local
-  Streamlit processes). For multi-host / production deployments, point
-  `DBOS_SYSTEM_DATABASE_URL` at Postgres so the worker and every Streamlit
-  replica share one database.
+  Streamlit processes); see [Production deployment](#production-deployment) for
+  multi-host setups (Postgres).
 - **Stable workflow names:** register workflows with `@DBOS.workflow(name=...)`
   so the client can `enqueue` them by string. Each enqueue uses a unique
   `workflow_id` (idempotency key) so it's safe across Streamlit reruns.
 - **One client per process:** wrap `DBOSClient(...)` in `@st.cache_resource` so
   reruns reuse the same connection pool.
+
+## Contributing
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the dev
+setup, test, and lint workflow.
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md). Please do not open a
+public issue for security reports.
 
 ## License
 

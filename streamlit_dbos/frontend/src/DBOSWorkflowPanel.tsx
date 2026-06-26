@@ -1,4 +1,10 @@
-import React, { useEffect, useState, useCallback, ReactNode } from "react"
+import React, {
+  useEffect,
+  useState,
+  useCallback,
+  useRef,
+  ReactNode,
+} from "react"
 import {
   Streamlit,
   withStreamlitConnection,
@@ -98,6 +104,36 @@ function isActive(status: string): boolean {
   return status === "PENDING" || status === "ENQUEUED" || status === "DELAYED"
 }
 
+const OUTPUT_MAX_CHARS = 500
+
+// Safely stringify a workflow output: a circular reference (or any other
+// JSON.stringify failure) must not break the card, and very long results are
+// truncated so a huge payload can't bloat the panel.
+function fmtOutput(value: unknown): string {
+  let text: string
+  try {
+    text = JSON.stringify(value)
+  } catch {
+    text = String(value)
+  }
+  if (text === undefined) text = String(value)
+  if (text.length > OUTPUT_MAX_CHARS) {
+    return text.slice(0, OUTPUT_MAX_CHARS) + "…"
+  }
+  return text
+}
+
+// A form field counts as "filled" when the user has supplied a value or a
+// non-empty default exists. Checkboxes are always optional (false is valid).
+function isFieldFilled(field: HitlField, value: unknown): boolean {
+  if (field.type === "checkbox") return true
+  const effective = value ?? field.default
+  if (effective === null || effective === undefined) return false
+  // A blank number input parses to NaN; treat that as not filled.
+  if (typeof effective === "number" && Number.isNaN(effective)) return false
+  return String(effective).trim().length > 0
+}
+
 /* ------------------------------------------------------------------ *
  * HITL action card
  * ------------------------------------------------------------------ */
@@ -110,9 +146,58 @@ function HitlCard(props: {
   const { req, disabled, onAction } = props
   const [form, setForm] = useState<Record<string, unknown>>({})
   const [text, setText] = useState<string>("")
+  // Synchronous double-submit guard. A ref (not state) so a second click in
+  // the same tick — before React re-renders the button as disabled — sees the
+  // flag set and bails. Reset when the request changes (below) so a re-prompt
+  // is never permanently locked.
+  const submittedRef = useRef(false)
+  const [submitting, setSubmitting] = useState(false)
+
+  // The same (workflow_id, topic) key can recur when a workflow re-prompts on
+  // the same topic, so React reuses this component instance. Reset the inputs
+  // and the submit lock whenever the underlying request actually changes,
+  // otherwise the new card would stay locked and show the prior answer.
+  const sig = `${req.workflow_id} ${req.topic} ${req.type} ${JSON.stringify(
+    req.fields || req.options || null,
+  )}`
+  const prevSig = useRef<string | null>(null)
+  if (prevSig.current !== sig) {
+    prevSig.current = sig
+    submittedRef.current = false
+    if (submitting) setSubmitting(false)
+    if (Object.keys(form).length > 0) setForm({})
+    if (text !== "") setText("")
+  }
 
   const setField = (name: string, value: unknown) =>
     setForm((f) => ({ ...f, [name]: value }))
+
+  // Single entry point for the text/form Submit buttons so a stray double
+  // click can't emit two responses.
+  const submit = (payload: unknown) => {
+    if (submittedRef.current) return
+    submittedRef.current = true
+    setSubmitting(true)
+    onAction(payload)
+  }
+
+  // Every field is required (and must be filled) except checkboxes.
+  const formComplete = (req.fields || []).every((f) =>
+    isFieldFilled(f, form[f.name]),
+  )
+
+  // Materialize the values actually shown to the operator (user input merged
+  // with each field's default) so the submitted payload matches what was
+  // displayed and validated — a defaulted field left untouched is still sent
+  // rather than silently dropped.
+  const buildFormPayload = (): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...form }
+    for (const f of req.fields || []) {
+      if (f.name in out) continue
+      if (f.default !== undefined && f.default !== null) out[f.name] = f.default
+    }
+    return out
+  }
 
   return (
     <div className="hitl-card">
@@ -132,14 +217,18 @@ function HitlCard(props: {
       {req.type === "approval" && (
         <div className="hitl-actions">
           <button
+            type="button"
             className="btn btn-approve"
+            aria-label="Approve"
             disabled={disabled}
             onClick={() => onAction({ approved: true })}
           >
             ✓ Approve
           </button>
           <button
+            type="button"
             className="btn btn-reject"
+            aria-label="Reject"
             disabled={disabled}
             onClick={() => onAction({ approved: false })}
           >
@@ -152,6 +241,7 @@ function HitlCard(props: {
         <div className="hitl-actions">
           {(req.options || []).map((opt) => (
             <button
+              type="button"
               key={opt}
               className="btn btn-choice"
               disabled={disabled}
@@ -167,15 +257,17 @@ function HitlCard(props: {
         <div className="hitl-form">
           <textarea
             className="input"
+            aria-label={req.title || "Response"}
             placeholder="Type your response…"
             value={text}
             disabled={disabled}
             onChange={(e) => setText(e.target.value)}
           />
           <button
+            type="button"
             className="btn btn-submit"
-            onClick={() => onAction({ text })}
-            disabled={disabled || text.trim().length === 0}
+            onClick={() => submit({ text })}
+            disabled={disabled || submitting || text.trim().length === 0}
           >
             Submit
           </button>
@@ -193,6 +285,7 @@ function HitlCard(props: {
                   <span>{label}</span>
                   <select
                     className="input"
+                    aria-label={label}
                     value={String(val)}
                     disabled={disabled}
                     onChange={(e) => setField(field.name, e.target.value)}
@@ -212,6 +305,7 @@ function HitlCard(props: {
                 <label key={field.name} className="field field-inline">
                   <input
                     type="checkbox"
+                    aria-label={label}
                     checked={Boolean(val)}
                     disabled={disabled}
                     onChange={(e) => setField(field.name, e.target.checked)}
@@ -226,6 +320,7 @@ function HitlCard(props: {
                   <span>{label}</span>
                   <textarea
                     className="input"
+                    aria-label={label}
                     value={String(val)}
                     disabled={disabled}
                     onChange={(e) => setField(field.name, e.target.value)}
@@ -238,6 +333,7 @@ function HitlCard(props: {
                 <span>{label}</span>
                 <input
                   className="input"
+                  aria-label={label}
                   type={field.type === "number" ? "number" : "text"}
                   value={String(val)}
                   disabled={disabled}
@@ -246,7 +342,7 @@ function HitlCard(props: {
                       field.name,
                       field.type === "number"
                         ? Number(e.target.value)
-                        : e.target.value
+                        : e.target.value,
                     )
                   }
                 />
@@ -254,9 +350,10 @@ function HitlCard(props: {
             )
           })}
           <button
+            type="button"
             className="btn btn-submit"
-            disabled={disabled}
-            onClick={() => onAction(form)}
+            disabled={disabled || submitting || !formComplete}
+            onClick={() => submit(buildFormPayload())}
           >
             Submit
           </button>
@@ -315,10 +412,23 @@ function WorkflowCard(props: {
   const { wf, allowManage, emit } = props
   const [open, setOpen] = useState(false)
   const active = isActive(wf.status)
+  const toggle = () => setOpen((o) => !o)
 
   return (
     <div className="wf-card">
-      <div className="wf-row" onClick={() => setOpen((o) => !o)}>
+      <div
+        className="wf-row"
+        role="button"
+        tabIndex={0}
+        aria-expanded={open}
+        onClick={toggle}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault()
+            toggle()
+          }
+        }}
+      >
         <span className={`chevron ${open ? "open" : ""}`}>▸</span>
         <span className="wf-name">{wf.name}</span>
         {statusBadge(wf.status)}
@@ -355,7 +465,7 @@ function WorkflowCard(props: {
             <div className="kv">
               <span className="k">Output</span>
               <span className="v">
-                <code>{JSON.stringify(wf.output)}</code>
+                <code>{fmtOutput(wf.output)}</code>
               </span>
             </div>
           )}
@@ -367,7 +477,9 @@ function WorkflowCard(props: {
             <div className="manage-actions">
               {active && (
                 <button
+                  type="button"
                   className="btn btn-sm btn-cancel"
+                  aria-label="Cancel workflow"
                   onClick={() => emit("cancel", { workflow_id: wf.id })}
                 >
                   Cancel
@@ -377,14 +489,18 @@ function WorkflowCard(props: {
                 wf.status === "ERROR" ||
                 wf.status === "MAX_RECOVERY_ATTEMPTS_EXCEEDED") && (
                 <button
+                  type="button"
                   className="btn btn-sm btn-resume"
+                  aria-label="Resume workflow"
                   onClick={() => emit("resume", { workflow_id: wf.id })}
                 >
                   Resume
                 </button>
               )}
               <button
+                type="button"
                 className="btn btn-sm btn-ghost"
+                aria-label="Fork workflow"
                 onClick={() => emit("fork", { workflow_id: wf.id })}
               >
                 Fork
@@ -401,7 +517,10 @@ function WorkflowCard(props: {
  * Root component
  * ------------------------------------------------------------------ */
 
-function DBOSWorkflowPanel({ args, theme }: ComponentProps): React.ReactElement {
+function DBOSWorkflowPanel({
+  args,
+  theme,
+}: ComponentProps): React.ReactElement {
   const a = args as PanelArgs
   const workflows = a.workflows || []
   const pending = a.pending || []
@@ -421,7 +540,7 @@ function DBOSWorkflowPanel({ args, theme }: ComponentProps): React.ReactElement 
       setNonce(next)
       Streamlit.setComponentValue({ action, nonce: next, ...(extra || {}) })
     },
-    [nonce]
+    [nonce],
   )
 
   // Keep the iframe sized to its content on every render.
@@ -459,7 +578,9 @@ function DBOSWorkflowPanel({ args, theme }: ComponentProps): React.ReactElement 
             </span>
           )}
           <button
+            type="button"
             className="btn btn-sm btn-ghost"
+            aria-label="Refresh"
             onClick={() => emit("refresh")}
             title="Refresh from the database"
           >
